@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 346" width="840" height="346" role="img" aria-label="Start, restart, events and waiting plugins: Spinalcord is the fastest of the three in all four" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<text x="0" y="24" font-size="20" font-weight="700" fill="#f0f6fc" text-anchor="start">And everything else</text>
+<text x="0" y="48" font-size="14" font-weight="400" fill="#9198a1" text-anchor="start">Less is better. Each box has its own scale.</text>
+<text x="0" y="88" font-size="15" font-weight="700" fill="#f0f6fc" text-anchor="start">Start a plugin</text>
+<path stroke="#3d444d" d="M91.5 100V188"/>
+<text x="80" y="118.9" font-size="14" font-weight="400" fill="#9198a1" text-anchor="end">Cordis</text>
+<path fill="#57524d" d="M92 106h214.00a4.00 4.00 0 0 1 4.00 4.00v8.00a4.00 4.00 0 0 1 -4.00 4.00h-214.00z"/>
+<text x="319.0" y="118.9" font-size="14" font-weight="400" fill="#9198a1" text-anchor="start">20,458 ns</text>
+<text x="80" y="148.9" font-size="14" font-weight="400" fill="#9198a1" text-anchor="end">cordis-rs</text>
+<path fill="#8b857e" d="M92 136h2.59a2.59 2.59 0 0 1 2.59 2.59v10.81a2.59 2.59 0 0 1 -2.59 2.59h-2.59z"/>
+<text x="106.18946133541891" y="148.9" font-size="14" font-weight="400" fill="#9198a1" text-anchor="start">487 ns</text>
+<text x="80" y="178.9" font-size="14" font-weight="700" fill="#f0f6fc" text-anchor="end">Spinalcord</text>
+<path fill="#ff4257" d="M92 166h0.41a0.41 0.41 0 0 1 0.41 0.41v15.18a0.41 0.41 0 0 1 -0.41 0.41h-0.41z"/>
+<text x="101.82051031381367" y="178.9" font-size="14" font-weight="700" fill="#f0f6fc" text-anchor="start">77 ns</text>
+<text x="435" y="88" font-size="15" font-weight="700" fill="#f0f6fc" text-anchor="start">Restart a plugin</text>
+<path stroke="#3d444d" d="M526.5 100V188"/>
+<text x="515" y="118.9" font-size="14" font-weight="400" fill="#9198a1" text-anchor="end">Cordis</text>
+<path fill="#57524d" d="M527 106h140.31a4.00 4.00 0 0 1 4.00 4.00v8.00a4.00 4.00 0 0 1 -4.00 4.00h-140.31z"/>
+<text x="680.3114293019688" y="118.9" font-size="14" font-weight="400" fill="#9198a1" text-anchor="start">5,178 ns</text>
+<text x="515" y="148.9" font-size="14" font-weight="400" fill="#9198a1" text-anchor="end">cordis-rs</text>
+<path fill="#8b857e" d="M527 136h214.00a4.00 4.00 0 0 1 4.00 4.00v8.00a4.00 4.00 0 0 1 -4.00 4.00h-214.00z"/>
+<text x="754.0" y="148.9" font-size="14" font-weight="400" fill="#9198a1" text-anchor="start">7,822 ns</text>
+<text x="515" y="178.9" font-size="14" font-weight="700" fill="#f0f6fc" text-anchor="end">Spinalcord</text>
+<path fill="#ff4257" d="M527 166h0.42a0.42 0.42 0 0 1 0.42 0.42v15.16a0.42 0.42 0 0 1 -0.42 0.42h-0.42z"/>
+<text x="536.8361032983892" y="178.9" font-size="14" font-weight="700" fill="#f0f6fc" text-anchor="start">30 ns</text>
+<text x="0" y="234" font-size="15" font-weight="700" fill="#f0f6fc" text-anchor="start">Send an event to 32 listeners</text>
+<path stroke="#3d444d" d="M91.5 246V334"/>
+<text x="80" y="264.9" font-size="14" font-weight="400" fill="#9198a1" text-anchor="end">Cordis</text>
+<path fill="#57524d" d="M92 252h214.00a4.00 4.00 0 0 1 4.00 4.00v8.00a4.00 4.00 0 0 1 -4.00 4.00h-214.00z"/>
+<text x="319.0" y="264.9" font-size="14" font-weight="400" fill="#9198a1" text-anchor="start">4,758 ns</text>
+<text x="80" y="294.9" font-size="14" font-weight="400" fill="#9198a1" text-anchor="end">cordis-rs</text>
+<path fill="#8b857e" d="M92 282h104.73a4.00 4.00 0 0 1 4.00 4.00v8.00a4.00 4.00 0 0 1 -4.00 4.00h-104.73z"/>
+<text x="209.7250945775536" y="294.9" font-size="14" font-weight="400" fill="#9198a1" text-anchor="start">2,373 ns</text>
+<text x="80" y="324.9" font-size="14" font-weight="700" fill="#f0f6fc" text-anchor="end">Spinalcord</text>
+<path fill="#ff4257" d="M92 312h1.90a1.90 1.90 0 0 1 1.90 1.90v12.20a1.90 1.90 0 0 1 -1.90 1.90h-1.90z"/>
+<text x="104.80285834384195" y="324.9" font-size="14" font-weight="700" fill="#f0f6fc" text-anchor="start">83 ns</text>
+<text x="435" y="234" font-size="15" font-weight="700" fill="#f0f6fc" text-anchor="start">Start 32 plugins that waited for a service</text>
+<path stroke="#3d444d" d="M526.5 246V334"/>
+<text x="515" y="264.9" font-size="14" font-weight="400" fill="#9198a1" text-anchor="end">Cordis</text>
+<path fill="#57524d" d="M527 252h214.00a4.00 4.00 0 0 1 4.00 4.00v8.00a4.00 4.00 0 0 1 -4.00 4.00h-214.00z"/>
+<text x="754.0" y="264.9" font-size="14" font-weight="400" fill="#9198a1" text-anchor="start">162,889 ns</text>
+<text x="515" y="294.9" font-size="14" font-weight="400" fill="#9198a1" text-anchor="end">cordis-rs</text>
+<path fill="#8b857e" d="M527 282h63.58a4.00 4.00 0 0 1 4.00 4.00v8.00a4.00 4.00 0 0 1 -4.00 4.00h-63.58z"/>
+<text x="603.5751953784479" y="294.9" font-size="14" font-weight="400" fill="#9198a1" text-anchor="start">50,492 ns</text>
+<text x="515" y="324.9" font-size="14" font-weight="700" fill="#f0f6fc" text-anchor="end">Spinalcord</text>
+<path fill="#ff4257" d="M527 312h0.59a0.59 0.59 0 0 1 0.59 0.59v14.83a0.59 0.59 0 0 1 -0.59 0.59h-0.59z"/>
+<text x="537.171042857406" y="324.9" font-size="14" font-weight="700" fill="#f0f6fc" text-anchor="start">875 ns</text>
+</svg>

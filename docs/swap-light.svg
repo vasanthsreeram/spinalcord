@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 206" width="840" height="206" role="img" aria-label="Replacing a plugin: Cordis 25,345 ns, cordis-rs 8,738 ns, Spinalcord 52 ns" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<text x="0" y="24" font-size="20" font-weight="700" fill="#1f2328" text-anchor="start">Replacing a plugin while the app runs</text>
+<text x="0" y="48" font-size="14" font-weight="400" fill="#59636e" text-anchor="start">Less is better. The red line is to scale.</text>
+<path stroke="#d1d9e0" d="M177.5 70V188"/>
+<text x="166" y="92.25" font-size="15" font-weight="400" fill="#59636e" text-anchor="end">Cordis (TypeScript)</text>
+<path fill="#c3bbb0" d="M178 76h536.00a4.00 4.00 0 0 1 4.00 4.00v14.00a4.00 4.00 0 0 1 -4.00 4.00h-536.00z"/>
+<text x="727.0" y="92.25" font-size="15" font-weight="400" fill="#59636e" text-anchor="start">25,345 ns</text>
+<text x="166" y="134.25" font-size="15" font-weight="400" fill="#59636e" text-anchor="end">cordis-rs (Rust)</text>
+<path fill="#8f867b" d="M178 118h182.17a4.00 4.00 0 0 1 4.00 4.00v14.00a4.00 4.00 0 0 1 -4.00 4.00h-182.17z"/>
+<text x="373.17163148550014" y="134.25" font-size="15" font-weight="400" fill="#59636e" text-anchor="start">8,738 ns</text>
+<text x="166" y="176.25" font-size="15" font-weight="700" fill="#1f2328" text-anchor="end">Spinalcord (Blood)</text>
+<path fill="#c4122a" d="M178 160h0.55a0.55 0.55 0 0 1 0.55 0.55v20.89a0.55 0.55 0 0 1 -0.55 0.55h-0.55z"/>
+<text x="188.10791083053857" y="176.25" font-size="15" font-weight="700" fill="#1f2328" text-anchor="start">52 ns</text>
+</svg>

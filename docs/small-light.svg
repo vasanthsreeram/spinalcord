@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 206" width="840" height="206" role="img" aria-label="Memory: Cordis 49 MB, cordis-rs 2.4 MB, Spinalcord 1.5 MB. On disk: Cordis with Node.js 66 MB, cordis-rs 1.4 MB, Spinalcord 0.2 MB" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<text x="0" y="24" font-size="20" font-weight="700" fill="#1f2328" text-anchor="start">Memory of a small app</text>
+<text x="0" y="48" font-size="14" font-weight="400" fill="#59636e" text-anchor="start">Less is better</text>
+<path stroke="#d1d9e0" d="M97.5 70V188"/>
+<text x="86" y="92.25" font-size="15" font-weight="400" fill="#59636e" text-anchor="end">Cordis</text>
+<path fill="#c3bbb0" d="M98 76h218.00a4.00 4.00 0 0 1 4.00 4.00v14.00a4.00 4.00 0 0 1 -4.00 4.00h-218.00z"/>
+<text x="329.0" y="92.25" font-size="15" font-weight="400" fill="#59636e" text-anchor="start">49 MB</text>
+<text x="86" y="134.25" font-size="15" font-weight="400" fill="#59636e" text-anchor="end">cordis-rs</text>
+<path fill="#8f867b" d="M98 118h6.87a4.00 4.00 0 0 1 4.00 4.00v14.00a4.00 4.00 0 0 1 -4.00 4.00h-6.87z"/>
+<text x="117.87346938775511" y="134.25" font-size="15" font-weight="400" fill="#59636e" text-anchor="start">2.4 MB</text>
+<text x="86" y="176.25" font-size="15" font-weight="700" fill="#1f2328" text-anchor="end">Spinalcord</text>
+<path fill="#c4122a" d="M98 160h3.40a3.40 3.40 0 0 1 3.40 3.40v15.20a3.40 3.40 0 0 1 -3.40 3.40h-3.40z"/>
+<text x="113.79591836734694" y="176.25" font-size="15" font-weight="700" fill="#1f2328" text-anchor="start">1.5 MB</text>
+<text x="435" y="24" font-size="20" font-weight="700" fill="#1f2328" text-anchor="start">What has to be on the disk</text>
+<text x="435" y="48" font-size="14" font-weight="400" fill="#59636e" text-anchor="start">Less is better. Cordis needs Node.js.</text>
+<path stroke="#d1d9e0" d="M532.5 70V188"/>
+<text x="521" y="92.25" font-size="15" font-weight="400" fill="#59636e" text-anchor="end">Cordis</text>
+<path fill="#c3bbb0" d="M533 76h218.00a4.00 4.00 0 0 1 4.00 4.00v14.00a4.00 4.00 0 0 1 -4.00 4.00h-218.00z"/>
+<text x="764.0" y="92.25" font-size="15" font-weight="400" fill="#59636e" text-anchor="start">66 MB</text>
+<text x="521" y="134.25" font-size="15" font-weight="400" fill="#59636e" text-anchor="end">cordis-rs</text>
+<path fill="#8f867b" d="M533 118h2.35a2.35 2.35 0 0 1 2.35 2.35v17.29a2.35 2.35 0 0 1 -2.35 2.35h-2.35z"/>
+<text x="546.709090909091" y="134.25" font-size="15" font-weight="400" fill="#59636e" text-anchor="start">1.4 MB</text>
+<text x="521" y="176.25" font-size="15" font-weight="700" fill="#1f2328" text-anchor="end">Spinalcord</text>
+<path fill="#c4122a" d="M533 160h0.34a0.34 0.34 0 0 1 0.34 0.34v21.33a0.34 0.34 0 0 1 -0.34 0.34h-0.34z"/>
+<text x="542.6727272727272" y="176.25" font-size="15" font-weight="700" fill="#1f2328" text-anchor="start">0.2 MB</text>
+</svg>
