@@ -1,0 +1,19 @@
+namespace spinalcord
+
+/// Registers something to undo when the plugin stops. Cleanups come back as `Job.Undo`, newest
+/// first, one at a time.
+pub fn Cord.cleanup<P, V, M>(mut c: Cord<P, V, M>, cx: Context, move msg: M) -> CleanupId fails { Error } {
+    check_open(c, cx)?
+    let at = attach(mut c, cx, .Cleanup)
+    c.entries[at.to_u64()].msg = .Some(move msg)
+    CleanupId { slot: at, serial: c.entries[at.to_u64()].serial }
+}
+
+/// Takes a cleanup back, to run it now or to forget it. Only one side can win: you get the message
+/// or the plugin's stop does, never both.
+pub fn Cord.take_cleanup<P, V, M: std.Storable>(mut c: Cord<P, V, M>, id: CleanupId) -> Option<M> {
+    if !holds(c, id.slot, id.serial, .Cleanup) { return .None }
+    let msg = std.mem.replace(mut c.entries[id.slot.to_u64()].msg, .None)
+    detach(mut c, id.slot)
+    msg
+}

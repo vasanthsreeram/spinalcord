@@ -1,0 +1,126 @@
+namespace bench
+
+// Each case mirrors one in cordis-core/benches/runtime_paths.rs: same work, same part timed.
+// Every line is the median of 31 rounds, in nanoseconds per operation.
+
+priv const ROUNDS: u64 = 31
+
+priv fn new_cord() -> spinalcord.Cord<u64, u64, u64> { spinalcord.Cord.new() }
+
+/// Settles and counts the starts, so each round can check that the work really happened.
+priv fn settle(mut c: spinalcord.Cord<u64, u64, u64>) -> u64 {
+    let starts: u64 = 0
+    c.settle { _, move job =>
+        if job is .Start { .. } { starts += 1 }
+        Result<(), str>.Ok(())
+    }
+    starts
+}
+
+priv fn spec(n: u64) -> spinalcord.Spec<u64> { spinalcord.Spec.new("noop", n) }
+
+priv fn median(mut xs: Vec<f64>) -> f64 {
+    xs.sort_by { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+    xs[xs.len() / 2]
+}
+
+priv fn spawn_round(n: u64) -> f64 fails { spinalcord.Error } {
+    let c = new_cord()
+    let total: u64 = 0
+    for i in 0..n {
+        let s = spec(i)
+        let cx = c.root()
+        let t = std.perf.now_ns()
+        let id = c.spawn(cx, move s)?
+        let starts = settle(mut c)
+        total += std.perf.now_ns() - t
+        let _ = c.dispose(id)
+        assert starts == 1 && settle(mut c) == 0 && c.state(id) is .Gone
+    }
+    total.to_f64() / n.to_f64()
+}
+
+priv fn change_round(n: u64, kind: u64) -> f64 fails { spinalcord.Error } {
+    let c = new_cord()
+    let id = c.spawn(c.root(), spec(0))?
+    let starts = settle(mut c)
+    let t = std.perf.now_ns()
+    for i in 0..n {
+        if kind == 0 { c.restart(id)? } else if kind == 1 { c.update(id, i)? } else { id = c.replace(id, spec(i))? }
+        starts += settle(mut c)
+    }
+    let out = (std.perf.now_ns() - t).to_f64() / n.to_f64()
+    assert starts == n + 1 && c.state(id) is .Active
+    out
+}
+
+priv fn emit_round(n: u64, listeners: u64) -> f64 fails { spinalcord.Error } {
+    let c = new_cord()
+    for i in 0..listeners { let _ = c.on(c.root(), "bench", i)? }
+    let sum: u64 = 0
+    let t = std.perf.now_ns()
+    for _ in 0..n { sum += c.emit("bench", .Everywhere) { _, move call => { let _ = call.msg.black_box() } } }
+    let out = (std.perf.now_ns() - t).to_f64() / n.to_f64()
+    assert sum == n * listeners
+    out
+}
+
+priv fn query_round(n: u64, listeners: u64) -> f64 fails { spinalcord.Error } {
+    let c = new_cord()
+    for i in 0..listeners { let _ = c.on(c.root(), "bench", i)? }
+    let hits: u64 = 0
+    let t = std.perf.now_ns()
+    for _ in 0..n {
+        let answer = c.query("bench", .Everywhere) { _, move call => if call.msg.black_box() == 1000 { Option<u64>.Some(1) } else { Option<u64>.None } }
+        if answer is .Some(_) { hits += 1 }
+    }
+    let out = (std.perf.now_ns() - t).to_f64() / n.to_f64()
+    assert hits == 0
+    out
+}
+
+priv fn publish_round(n: u64, users: u64) -> f64 fails { spinalcord.Error } {
+    let c = new_cord()
+    for i in 0..users { let _ = c.spawn(c.root(), spec(i).using("db"))? }
+    assert settle(mut c) == 0
+    let total: u64 = 0
+    let cx = c.root()
+    for i in 0..n {
+        let t = std.perf.now_ns()
+        let id = c.publish(cx, "db", i)?
+        let starts = settle(mut c)
+        total += std.perf.now_ns() - t
+        assert starts == users
+        let _ = c.withdraw(id)
+        assert settle(mut c) == 0
+    }
+    total.to_f64() / n.to_f64()
+}
+
+priv fn round(case: u64, n: u64, size: u64) -> f64 fails { spinalcord.Error } {
+    match case {
+        0 => spawn_round(n)?,
+        1 | 2 | 3 => change_round(n, case - 1)?,
+        4 => emit_round(n, size)?,
+        5 => query_round(n, size)?,
+        _ => publish_round(n, size)?,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let cases: [(str, u64, u64, u64); 13] = [
+        ("lifecycle/spawn_initial_settle", 0, 20000, 0), ("lifecycle/restart", 1, 50000, 0),
+        ("lifecycle/update", 2, 50000, 0), ("lifecycle/era_swap", 3, 50000, 0),
+        ("event/emit/0", 4, 500000, 0), ("event/emit/1", 4, 500000, 1), ("event/emit/32", 4, 50000, 32),
+        ("event/query_all_miss/0", 5, 500000, 0), ("event/query_all_miss/1", 5, 500000, 1),
+        ("event/query_all_miss/32", 5, 50000, 32), ("service/publish_and_converge/0", 6, 50000, 0),
+        ("service/publish_and_converge/1", 6, 20000, 1), ("service/publish_and_converge/32", 6, 2000, 32),
+    ]
+    for case in cases {
+        let times: Vec<f64> = []
+        for _ in 0..ROUNDS { times.push(try { round(case.1, case.2, case.3)? } catch { _ => return 1 }) }
+        let ns = median(mut times)
+        let _ = try std.sys.Stdio.write_out("${case.0}\t$ns\n")
+    }
+    0
+}

@@ -1,0 +1,167 @@
+namespace spinalcord
+
+/// Listens to an event. `msg` comes back with every delivery, so your code knows what to do. The
+/// listener goes away with the plugin's run.
+pub fn Cord.on<P, V, M>(mut c: Cord<P, V, M>, cx: Context, event: str, move msg: M) -> ListenerId fails { Error } {
+    c.on_with(cx, event, move msg, ListenOptions {})?
+}
+
+/// `on` with options.
+pub fn Cord.on_with<P, V, M>(mut c: Cord<P, V, M>, cx: Context, event: str, move msg: M, options: ListenOptions) -> ListenerId fails { Error } {
+    check_open(c, cx)?
+    let id = intern(mut c, event)
+    let at = attach(mut c, cx, .Listener)
+    let i = at.to_u64()
+    c.entries[i].name = id
+    c.entries[i].msg = .Some(move msg)
+    c.entries[i].options = options
+    c.entries[i].depth = cx.path.len() - 1
+    c.entries[i].scope = cx.path[cx.path.len() - 1]
+    if options.first { let _ = try c.events[id.to_u64()].insert(0, at) } else { c.events[id.to_u64()].push(at) }
+    ListenerId { slot: at, serial: c.entries[i].serial }
+}
+
+/// Stops listening. Answers `false` when the listener was already gone.
+pub fn Cord.off<P, V, M>(mut c: Cord<P, V, M>, id: ListenerId) -> bool {
+    if !holds(c, id.slot, id.serial, .Listener) { return false }
+    unlist(mut c, id.slot)
+    detach(mut c, id.slot)
+    true
+}
+
+/// A context for a new scope below this one. Events routed to it also reach the scopes above, but
+/// not the ones beside or below it.
+pub fn Cord.child_scope<P, V, M>(mut c: Cord<P, V, M>, cx: Context) -> Context {
+    let out = cx.clone()
+    out.path.push(next_serial(mut c))
+    out
+}
+
+/// The listeners an event reaches now, in order. Claim each one with `claim` just before you run
+/// it. The other operations here are built from these two.
+pub fn Cord.listeners<P, V, M>(c: Cord<P, V, M>, event: str, to: Routing) -> Vec<ListenerId> {
+    let out: Vec<ListenerId> = []
+    if c.ids.get_cloned(event) is .Some(id) {
+        for at in c.events[id.to_u64()] {
+            if hears(c, at, to) { out.push(ListenerId { slot: at, serial: c.entries[at.to_u64()].serial }) }
+        }
+    }
+    out
+}
+
+/// Takes one delivery, or `.None` when the listener is gone. This is where a `once` listener goes.
+pub fn Cord.claim<P, V, M: std.Clone + std.Storable>(mut c: Cord<P, V, M>, id: ListenerId) -> Option<Call<M>> {
+    if !holds(c, id.slot, id.serial, .Listener) { return .None }
+    let i = id.slot.to_u64()
+    let owner = c.entries[i].owner
+    let fiber = FiberId { slot: owner, serial: c.fibers[owner.to_u64()].serial }
+    if c.entries[i].options.once {
+        let msg = std.mem.replace(mut c.entries[i].msg, .None)
+        unlist(mut c, id.slot)
+        detach(mut c, id.slot)
+        if msg is .Some(m) { return .Some(Call { fiber, msg: m }) }
+        return .None
+    }
+    if c.entries[i].msg.clone() is .Some(m) { .Some(Call { fiber, msg: m }) } else { .None }
+}
+
+/// Tells every listener, in order, and answers how many heard it. The first failure ends it.
+@inline
+pub fn Cord.emit<P, V, M: std.Clone + std.Storable>(mut c: Cord<P, V, M>, event: str, to: Routing, run: (mut Cord<P, V, M>, move Call<M>) -> () fails E) -> u64 fails E {
+    let hits = gather(mut c, event, to)
+    let count: u64 = 0
+    for i in 0..hits.len() {
+        let hit = hits[i]
+        if c.claim(ListenerId { slot: hit.0, serial: hit.1 }) is .Some(call) {
+            count += 1
+            run(mut c, move call)?
+        }
+    }
+    give_back(mut c, move hits)
+    count
+}
+
+/// Tells every listener, whatever goes wrong, and answers the failures in listener order.
+@inline
+pub fn Cord.emit_all<P, V, M: std.Clone + std.Storable, E>(mut c: Cord<P, V, M>, event: str, to: Routing, run: (mut Cord<P, V, M>, move Call<M>) -> Result<(), E>) -> Vec<E> {
+    let hits = gather(mut c, event, to)
+    let failures: Vec<E> = []
+    for i in 0..hits.len() {
+        let hit = hits[i]
+        if c.claim(ListenerId { slot: hit.0, serial: hit.1 }) is .Some(call) {
+            match move run(mut c, move call) { .Ok(_) => {}, .Err(e) => failures.push(move e) }
+        }
+    }
+    give_back(mut c, move hits)
+    failures
+}
+
+/// Asks listeners in order until one answers. `false`, zero and empty text are answers too.
+@inline
+pub fn Cord.query<P, V, M: std.Clone + std.Storable, R>(mut c: Cord<P, V, M>, event: str, to: Routing, run: (mut Cord<P, V, M>, move Call<M>) -> Option<R> fails E) -> Option<R> fails E {
+    let hits = gather(mut c, event, to)
+    let answer: Option<R> = .None
+    for i in 0..hits.len() {
+        let hit = hits[i]
+        if c.claim(ListenerId { slot: hit.0, serial: hit.1 }) is .Some(call) {
+            answer = run(mut c, move call)?
+            if answer is .Some(_) { break }
+        }
+    }
+    give_back(mut c, move hits)
+    answer
+}
+
+/// Passes a value through the listeners in order. Each one changes it, or stops the waterfall.
+@inline
+pub fn Cord.waterfall<P, V, M: std.Clone + std.Storable, T>(mut c: Cord<P, V, M>, event: str, to: Routing, move value: T, run: (mut Cord<P, V, M>, move Call<M>, move T) -> Flow<T> fails E) -> T fails E {
+    let hits = gather(mut c, event, to)
+    let now = move value
+    for i in 0..hits.len() {
+        let hit = hits[i]
+        if c.claim(ListenerId { slot: hit.0, serial: hit.1 }) is .Some(call) {
+            match move run(mut c, move call, move now)? {
+                .Next(v) => { now = move v },
+                .Stop(v) => {
+                    now = move v
+                    break
+                },
+            }
+        }
+    }
+    give_back(mut c, move hits)
+    now
+}
+
+// Internals
+
+priv fn hears<P, V, M>(c: Cord<P, V, M>, at: u32, to: Routing) -> bool {
+    match to {
+        .Everywhere => true,
+        .Scope { path } => {
+            let e = c.entries[at.to_u64()]
+            e.options.global || (e.depth < path.len() && path[e.depth] == e.scope)
+        },
+    }
+}
+
+/// The listeners to visit, in a buffer that the next event reuses.
+priv fn gather<P, V, M>(mut c: Cord<P, V, M>, event: str, to: Routing) -> Vec<(u32, u64)> {
+    let out = std.mem.take(mut c.scratch)
+    if c.ids.get_cloned(event) is .Some(id) {
+        for at in c.events[id.to_u64()] {
+            if hears(c, at, to) { out.push((at, c.entries[at.to_u64()].serial)) }
+        }
+    }
+    out
+}
+
+priv fn give_back<P, V, M>(mut c: Cord<P, V, M>, move hits: Vec<(u32, u64)>) {
+    hits.clear()
+    c.scratch = move hits
+}
+
+priv fn unlist<P, V, M>(mut c: Cord<P, V, M>, at: u32) {
+    let event = c.entries[at.to_u64()].name.to_u64()
+    if c.events[event].find_index({ x => x == at }) is .Some(i) { let _ = try c.events[event].remove(i) }
+}

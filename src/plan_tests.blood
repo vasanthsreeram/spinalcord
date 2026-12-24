@@ -1,0 +1,58 @@
+namespace spinalcord
+
+priv fn why(text: str) -> str { try { let _ = Plan.parse(text)?; "fine" } catch { e => "${e.at}: ${e.why}" } }
+
+test "a plan loads groups, realms and disabled rows" {
+    let plan = Plan.parse(r#"{"plugins": [
+        {"key": "db", "config": {"size": 5}},
+        {"group": "a", "isolate": {"cache": "private"}, "plugins": [
+            {"key": "cache", "config": 1}, {"key": "chat", "name": "chat-a", "uses": ["db", "cache"]}]},
+        {"group": "b", "isolate": {"cache": "shared:x"}, "plugins": [{"key": "cache", "config": 2}]},
+        {"key": "peek", "isolate": {"cache": "shared:x"}, "uses": ["cache"]},
+        {"key": "lost", "uses": ["cache"]},
+        {"key": "off", "disabled": true, "plugins": [{"key": "inner"}]},
+        {"key": "unknown"}
+    ]}"#)?
+    for _ in 0..2 {
+        let c: Cord<str, u64, u64> = Cord.new()
+        let out = c.load(c.root(), plan) { key, _ =>
+            if key == "unknown" { Result<Spec<str>, str>.Err("no such plugin") } else { Result<Spec<str>, str>.Ok(Spec.new(key.clone(), key.clone())) }
+        }?
+        let keys = [x.key.clone() for x in out]
+        assert keys == ["db", "cache", "chat", "cache", "peek", "lost", "off", "inner", "unknown"]
+        assert out[6].outcome is .Disabled && out[7].outcome is .Disabled
+        assert out[8].outcome is .Refused(w) && w == "no such plugin"
+        let cached: u64 = 0
+        c.settle { mut c, move job =>
+            if job is .Start { cx, plugin } {
+                if plugin == "db" { let _ = try c.publish(cx, "db", 0) }
+                if plugin == "cache" {
+                    cached += 1
+                    let _ = try c.publish(cx, "cache", cached)
+                }
+                if plugin == "peek" { assert c.service(cx, "cache") is .Some(v) && v == 2 }
+                if plugin == "chat" { assert c.service(cx, "cache") is .Some(v) && v == 1 }
+            }
+            Result<(), str>.Ok(())
+        }
+        let names = [i.name.clone() for i in c.fibers()]
+        assert names == ["db", "cache", "chat-a", "cache", "peek", "lost"]
+        for i in c.fibers() { assert i.state == (if i.name == "lost" { State.Pending } else { State.Active }) }
+    }
+}
+
+test "a bad plan says where and why" {
+    assert why("{") == ": not valid JSON"
+    assert why("[]") == ": must be an object"
+    assert why("{}") == "plugins: missing"
+    assert why(r#"{"plugins": 1}"#) == "plugins: must be a list"
+    assert why(r#"{"plugins": [{}]}"#) == "plugins[0]: needs either a key or a group"
+    assert why(r#"{"plugins": [{"key": "a", "group": "b"}]}"#) == "plugins[0]: needs either a key or a group"
+    assert why(r#"{"plugins": [{"key": "a", "disabeld": true}]}"#) == "plugins[0].disabeld: unknown field"
+    assert why(r#"{"plugins": [{"key": "a", "key": "b"}]}"#) != "fine"
+    assert why(r#"{"plugins": [{"group": "g", "plugins": [{"key": 3}]}]}"#) == "plugins[0].plugins[0].key: must be a name"
+    assert why(r#"{"plugins": [{"group": "g", "uses": []}]}"#) == "plugins[0].uses: only for a plugin"
+    assert why(r#"{"plugins": [{"key": "a", "uses": [""]}]}"#) == "plugins[0].uses[0]: must be a name"
+    assert why(r#"{"plugins": [{"key": "a", "isolate": {"db": "mine"}}]}"#) == "plugins[0].isolate.db: must be \"private\" or \"shared:NAME\""
+    assert why(r#"{"plugins": [{"key": "a", "disabled": 1}]}"#) == "plugins[0].disabled: must be true or false"
+}

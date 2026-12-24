@@ -1,0 +1,9 @@
+/// `spinalcord`: a plugin runtime for long-lived programs. It decides what starts, what stops and
+/// in which order; your code does the work. Pure Blood, no dependencies and no capabilities.
+Package {
+    name: "spinalcord"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: [.Clock, .Scheduler]
+}

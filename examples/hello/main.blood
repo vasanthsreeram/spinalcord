@@ -1,0 +1,66 @@
+namespace hello
+
+@derive(Copy) pub enum Plugin { Database, Greeter }
+pub struct Service { greeting: str }
+@derive(Copy) pub enum Msg { CloseDatabase, Greet }
+
+/// Every start and every cleanup of the program goes through here. It may do any I/O.
+fn work(mut cord: spinalcord.Cord<Plugin, Service, Msg>, move job: spinalcord.Job<Plugin, Msg>) -> () needs { std.sys.Stdio } fails { spinalcord.Error, std.sys.IoError } {
+    match job {
+        .Start { cx, plugin } => match plugin {
+            .Database => {
+                std.sys.Stdio.write_out("database: open\n")?
+                let _ = cord.cleanup(cx, .CloseDatabase)?
+                let _ = cord.publish(cx, "db", Service { greeting: "hello" })?
+            },
+            .Greeter => {
+                std.sys.Stdio.write_out("greeter: ready\n")?
+                let _ = cord.on(cx, "visit", .Greet)?
+            },
+        },
+        .Undo { msg, .. } => match msg {
+            .CloseDatabase => std.sys.Stdio.write_out("database: closed\n")?,
+            .Greet => {},
+        },
+    }
+}
+
+/// `work` with its failures as text, the way `settle` wants them.
+fn run(mut cord: spinalcord.Cord<Plugin, Service, Msg>) needs { std.sys.Stdio } {
+    cord.settle { mut cord, move job =>
+        try {
+            work(mut cord, move job)?
+            Result<(), str>.Ok(())
+        } catch {
+            std.sys.IoError { .. } => Result<(), str>.Err("can't write"),
+            _ => Result<(), str>.Err("refused"),
+        }
+    }
+}
+
+fn greet(mut cord: spinalcord.Cord<Plugin, Service, Msg>, visitor: str) needs { std.sys.Stdio } {
+    let _ = cord.emit("visit", .Everywhere) { mut cord, move call =>
+        if cord.context(call.fiber) is .Some(cx) {
+            if cord.service(cx, "db") is .Some(db) {
+                let _ = try std.sys.Stdio.write_out("${db.greeting}, $visitor\n")
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let cord: spinalcord.Cord<Plugin, Service, Msg> = spinalcord.Cord.new()
+    try {
+        // The greeter comes first, but it waits for the database.
+        let _ = cord.spawn(cord.root(), spinalcord.Spec.new("greeter", Plugin.Greeter).using("db"))?
+        let _ = cord.spawn(cord.root(), spinalcord.Spec.new("database", Plugin.Database))?
+        run(mut cord)
+        greet(mut cord, "Ada")
+        cord.shutdown()
+        run(mut cord)
+        0
+    } catch { e => {
+        std.sys.Stdio.eprintln("hello: $e")
+        1
+    } }
+}

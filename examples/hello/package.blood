@@ -1,0 +1,7 @@
+/// The smallest complete program: one plugin that needs a database, and a database.
+Package {
+    name: "hello"
+    entry: "hello.main"
+    deps: [Dep { name: "spinalcord" }]
+    caps: [.Stdio]
+}

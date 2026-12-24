@@ -1,0 +1,156 @@
+namespace spinalcord
+
+/// Ends every index chain in the slabs below.
+priv const NONE: u32 = 4294967295
+
+/// One running copy of a plugin. It stays the same through restarts and updates, and it's never
+/// reused: once the fiber is gone, its id answers `.Gone` forever.
+@derive(Copy, Eq, Hash, Show)
+pub struct FiberId { priv slot: u32, priv serial: u64 }
+
+/// One published service.
+@derive(Copy, Eq, Hash, Show)
+pub struct ServiceId { priv slot: u32, priv serial: u64 }
+
+/// One event listener.
+@derive(Copy, Eq, Hash, Show)
+pub struct ListenerId { priv slot: u32, priv serial: u64 }
+
+/// One pending cleanup.
+@derive(Copy, Eq, Hash, Show)
+pub struct CleanupId { priv slot: u32, priv serial: u64 }
+
+/// One timer.
+@derive(Copy, Eq, Hash, Show)
+pub struct TimerId { priv slot: u32, priv serial: u64 }
+
+/// A private place for services. Two contexts see the same service only when they map its name to
+/// the same realm. There's no parent realm and no fallback.
+@derive(Copy, Eq, Hash, Show)
+pub struct Realm { priv id: u64 }
+
+/// Where a fiber is in its life.
+@derive(Copy, Eq, Hash, Show)
+pub enum State {
+    /// Waits for a service it uses.
+    Pending
+    /// Your code is starting it.
+    Starting
+    /// Started, and its services are visible.
+    Active
+    /// Its cleanups are running.
+    Stopping
+    /// Its start failed. It tries again when a service it uses changes, or on `restart`.
+    Failed
+    /// Removed, or never part of this cord.
+    Gone
+}
+
+/// Why a call was refused. A refused call changes nothing.
+@derive(Eq, Show)
+pub enum Error {
+    /// The context's plugin has stopped, or belongs to another cord.
+    Closed
+    /// The fiber is gone, or already on its way out.
+    Gone
+    /// This realm already has a service with this name.
+    Taken { name: str }
+    /// The realm belongs to another cord.
+    ForeignRealm
+    /// A repeating timer needs a period above zero.
+    ZeroPeriod
+}
+
+/// What to start: your plugin value, a name for people to read, and the services it uses.
+pub struct Spec<P> {
+    pub plugin: P
+    pub name: str
+    pub uses: Vec<str> = []
+}
+
+pub fn Spec.new<P>(move name: str, move plugin: P) -> Spec<P> { Spec { plugin, name } }
+
+/// Adds a service that must be there before the plugin starts.
+pub fn Spec.using<P>(move s: Spec<P>, move service: str) -> Spec<P> {
+    let out = move s
+    if !out.uses.contains(service) { out.uses.push(move service) }
+    out
+}
+
+/// A plugin's view of the cord: who it is, which events reach it and which realm each service
+/// name leads to. Clone it freely. It stops accepting registrations when its plugin stops.
+pub struct Context {
+    priv fiber: FiberId
+    priv run: u64
+    priv path: Vec<u64>
+    priv realms: Vec<(u32, u64)>
+}
+
+/// The fiber this context belongs to.
+pub fn Context.fiber(cx: Context) -> FiberId { cx.fiber }
+
+/// Routes an event to listeners in this context's scope and in the scopes above it.
+pub fn Context.scope(cx: Context) -> Routing { .Scope { path: cx.path.clone() } }
+
+/// Which listeners may hear an event.
+pub enum Routing {
+    Everywhere
+    Scope { priv path: Vec<u64> }
+}
+
+/// Options for `Cord.on_with`.
+@derive(Copy, Eq, Show)
+pub struct ListenOptions {
+    /// Goes before the listeners that are already there.
+    pub first: bool = false
+    /// Goes away just before its first call.
+    pub once: bool = false
+    /// Hears the event whatever its routing.
+    pub global: bool = false
+}
+
+/// Work for your code. `Start` runs a plugin; `Undo` runs one cleanup that it registered.
+pub enum Job<P, M> {
+    Start { cx: Context, plugin: P }
+    Undo { cx: Context, msg: M }
+}
+
+/// Proof that a job is still open. It's `linear`, so a program that forgets to finish a job with
+/// `Cord.done` or `Cord.fail` doesn't compile.
+pub linear struct Ticket { priv slot: u32, priv serial: u64 }
+
+/// A job and its ticket.
+pub struct Step<P, M> { pub ticket: Ticket, pub job: Job<P, M> }
+
+/// One delivery to a listener or from a timer: whose it is, and the message it was given.
+pub struct Call<M> { pub fiber: FiberId, pub msg: M }
+
+/// A plain summary of one fiber.
+@derive(Eq, Show)
+pub struct FiberInfo {
+    pub id: FiberId
+    pub name: str
+    pub state: State
+    /// The services it still waits for.
+    pub missing: Vec<str>
+    /// Why its last start failed, or empty.
+    pub failure: str
+}
+
+/// One entry of the log that `Cord.watch` turns on.
+@derive(Eq, Show)
+pub enum Change {
+    Moved { fiber: FiberId, name: str, from: State, to: State }
+    ServiceUp { name: str, by: FiberId }
+    ServiceDown { name: str, by: FiberId }
+    StartFailed { fiber: FiberId, name: str, why: str }
+    CleanupFailed { fiber: FiberId, name: str, why: str }
+}
+
+/// What a mapper decided in `Cord.waterfall`.
+pub enum Flow<T> {
+    /// Hands the value to the next listener.
+    Next(T)
+    /// Ends the waterfall with this value.
+    Stop(T)
+}

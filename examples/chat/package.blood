@@ -1,0 +1,7 @@
+/// Two tenants from one JSON plan: private rooms, one shared audit log, a live update and a timer.
+Package {
+    name: "chat"
+    entry: "chat.main"
+    deps: [Dep { name: "spinalcord" }]
+    caps: [.Stdio]
+}

@@ -1,0 +1,435 @@
+namespace spinalcord
+
+/// One service a fiber uses, and the exact publication it last started with.
+@derive(Copy)
+priv struct Edge { name: u32, place: u32, entry: u32, bound: u64 }
+
+priv struct Fiber<P> {
+    serial: u64
+    name: str
+    /// One value; only the root has none.
+    plugin: Vec<P>
+    /// An update waits here, so cleanups of the old run still see the old plugin.
+    update: Vec<P>
+    edges: Vec<Edge>
+    state: State
+    /// The run in progress. Contexts of earlier runs are closed.
+    run: u64
+    open: bool
+    /// Its edges hold their publications.
+    holding: bool
+    /// Its job is with the caller.
+    busy: bool
+    queued: bool
+    leaving: bool
+    stale: bool
+    broken: bool
+    failure: str
+    path: Vec<u64>
+    realms: Vec<(u32, u64)>
+    /// The newest obligation of the current run.
+    tail: u32
+    /// How many runs of other fibers still hold this fiber's services.
+    held: u64
+    /// The `Child` entry of the fiber that owns this one.
+    owned_by: u32
+    /// The fiber that must be gone before this one starts.
+    after: FiberId
+    /// The fiber that waits for this one to go.
+    successor: FiberId
+}
+
+@derive(Copy, Eq)
+priv enum Kind { Free, Service, Listener, Cleanup, Timer, Child }
+
+/// One obligation of a run. Entries of a fiber form a list, newest last, so any of them can go
+/// early in O(1) and the rest are undone newest first.
+priv struct Entry<V, M> {
+    serial: u64
+    kind: Kind
+    owner: u32
+    prev: u32
+    next: u32
+    name: u32 = 0
+    place: u32 = NONE
+    /// A service that lookups can find.
+    live: bool = false
+    users: u64 = 0
+    value: Option<V> = .None
+    msg: Option<M> = .None
+    options: ListenOptions = ListenOptions {}
+    scope: u64 = 0
+    depth: u64 = 0
+    at: u64 = 0
+    period: u64 = 0
+    child: FiberId = FiberId { slot: 0, serial: 0 }
+}
+
+/// A slot for one service name in one realm: the publication in it and the fibers that use it.
+priv struct Place { name: u32, realm: u64, entry: u32, users: Vec<u32> }
+
+/// The runtime. `P` is your plugin type, `V` your service type and `M` the messages you attach to
+/// listeners, timers and cleanups. All three are usually enums.
+///
+/// It's an ordinary value with one owner: no threads, no locks, no global state. It never calls
+/// your code by itself. You ask it for the next step.
+pub struct Cord<P, V, M> {
+    priv tag: u64
+    priv clock: u64
+    priv fibers: Vec<Fiber<P>>
+    priv free_fibers: Vec<u32>
+    priv entries: Vec<Entry<V, M>>
+    priv free_entries: Vec<u32>
+    priv ids: Map<str, u32>
+    priv names: Vec<str>
+    priv place_ids: Map<(u32, u64), u32>
+    priv places: Vec<Place>
+    priv free_places: Vec<u32>
+    priv events: Vec<Vec<u32>>
+    /// Fibers to look at: `hot` first, newest first, then `queue` in order from `head`.
+    priv hot: Vec<u32>
+    priv queue: Vec<u32>
+    priv head: u64
+    priv open_jobs: u64
+    priv scratch: Vec<(u32, u64)>
+    priv timers: Vec<(u64, u64, u32)>
+    priv log: Vec<Change>
+    priv log_limit: u64
+    priv log_missed: u64
+}
+
+/// An empty cord.
+pub fn Cord.new<P, V, M>() -> Cord<P, V, M> { Cord.tagged(0) }
+
+/// An empty cord whose ids can't be mistaken for those of a cord with another tag. Give each cord
+/// its own tag when one program has several.
+pub fn Cord.tagged<P, V, M>(tag: u16) -> Cord<P, V, M> {
+    let base = (tag.to_u64() << 48) + 1
+    let nobody = FiberId { slot: 0, serial: 0 }
+    let root: Fiber<P> = Fiber {
+        serial: base, name: "root", plugin: [], update: [], edges: [], state: .Active
+        run: base, open: true, holding: false, busy: false, queued: false, leaving: false
+        stale: false, broken: false, failure: "", path: [base], realms: [], tail: NONE, held: 0
+        owned_by: NONE, after: nobody, successor: nobody
+    }
+    let fibers: Vec<Fiber<P>> = []
+    fibers.push(move root)
+    Cord {
+        tag: tag.to_u64(), clock: base, fibers: move fibers, free_fibers: [], entries: []
+        free_entries: [], ids: Map.new(), names: [], place_ids: Map.new(), places: [], free_places: [], events: [], hot: []
+        queue: [], head: 0, open_jobs: 0, scratch: [], timers: [], log: [], log_limit: 0
+        log_missed: 0
+    }
+}
+
+/// The context of the program itself. It never closes.
+pub fn Cord.root<P, V, M>(c: Cord<P, V, M>) -> Context {
+    let base = c.fibers[0].serial
+    Context { fiber: FiberId { slot: 0, serial: base }, run: base, path: [base], realms: [] }
+}
+
+/// The context of a fiber's current run, or `.None` when it isn't running.
+pub fn Cord.context<P, V, M>(c: Cord<P, V, M>, id: FiberId) -> Option<Context> {
+    if !is_live(c, id) { return .None }
+    let f = c.fibers[id.slot.to_u64()]
+    if f.run == 0 { return .None }
+    .Some(Context { fiber: id, run: f.run, path: f.path.clone(), realms: f.realms.clone() })
+}
+
+// Starting and stopping
+
+/// Adds a plugin. It starts on a later `next`, once every service it uses is there. It lives until
+/// `dispose`, even when the plugin that added it stops; see `spawn_child` for the other way.
+pub fn Cord.spawn<P, V, M>(mut c: Cord<P, V, M>, cx: Context, move spec: Spec<P>) -> FiberId fails { Error } {
+    check_open(c, cx)?
+    admit(mut c, cx.path.clone(), cx.realms.clone(), move spec)
+}
+
+/// Adds a plugin that belongs to this one: it's stopped, and fully cleaned up, before the older
+/// cleanups of its owner run.
+pub fn Cord.spawn_child<P, V, M>(mut c: Cord<P, V, M>, cx: Context, move spec: Spec<P>) -> FiberId fails { Error } {
+    check_open(c, cx)?
+    let id = admit(mut c, cx.path.clone(), cx.realms.clone(), move spec)
+    let at = attach(mut c, cx, .Child)
+    c.entries[at.to_u64()].child = id
+    c.fibers[id.slot.to_u64()].owned_by = at
+    id
+}
+
+/// Stops a fiber for good. Its cleanups run on later steps. Answers `false` when it's already gone
+/// or leaving. Safe to call from anywhere, also from the plugin itself.
+pub fn Cord.dispose<P, V, M>(mut c: Cord<P, V, M>, id: FiberId) -> bool {
+    if id.slot == 0 || !is_live(c, id) { return false }
+    let i = id.slot.to_u64()
+    if c.fibers[i].leaving { return false }
+    c.fibers[i].leaving = true
+    wake(mut c, id.slot)
+    true
+}
+
+/// Stops every fiber, newest first. A service always outlives the plugins that use it.
+pub fn Cord.shutdown<P, V, M>(mut c: Cord<P, V, M>) {
+    let live: Vec<(u64, u32)> = []
+    for i in 1..c.fibers.len() {
+        if c.fibers[i].serial != 0 && !c.fibers[i].leaving { live.push((c.fibers[i].serial, i.to_u32())) }
+    }
+    live.sort_by { a, b => b.0.cmp(a.0) }
+    for x in live {
+        c.fibers[x.1.to_u64()].leaving = true
+        wake(mut c, x.1)
+    }
+}
+
+/// Cleans a fiber up and starts it again with the same plugin.
+pub fn Cord.restart<P, V, M>(mut c: Cord<P, V, M>, id: FiberId) fails { Error } {
+    check_staying(c, id)?
+    c.fibers[id.slot.to_u64()].stale = true
+    wake(mut c, id.slot)
+}
+
+/// Cleans a fiber up and starts it again with a new plugin value. It keeps its id. Cleanups of the
+/// old run still see the old value.
+pub fn Cord.update<P, V, M>(mut c: Cord<P, V, M>, id: FiberId, move plugin: P) fails { Error } {
+    check_staying(c, id)?
+    c.fibers[id.slot.to_u64()].update = one(move plugin)
+    c.fibers[id.slot.to_u64()].stale = true
+    wake(mut c, id.slot)
+}
+
+/// Swaps a fiber for a new one in the same place. The new one gets its own id and starts only
+/// after the old one is fully cleaned up.
+pub fn Cord.replace<P, V, M>(mut c: Cord<P, V, M>, id: FiberId, move spec: Spec<P>) -> FiberId fails { Error } {
+    check_staying(c, id)?
+    let i = id.slot.to_u64()
+    let path = c.fibers[i].path.clone()
+    path.truncate(path.len() - 1)
+    let realms = c.fibers[i].realms.clone()
+    let new = admit(mut c, move path, move realms, move spec)
+    let owned_by = c.fibers[i].owned_by
+    c.fibers[new.slot.to_u64()].after = id
+    c.fibers[new.slot.to_u64()].owned_by = owned_by
+    c.fibers[i].successor = new
+    c.fibers[i].owned_by = NONE
+    if owned_by != NONE { c.entries[owned_by.to_u64()].child = new }
+    let _ = c.dispose(id)
+    new
+}
+
+// Questions
+
+/// Where the fiber is now.
+pub fn Cord.state<P, V, M>(c: Cord<P, V, M>, id: FiberId) -> State {
+    if is_live(c, id) { c.fibers[id.slot.to_u64()].state } else { .Gone }
+}
+
+/// The plugin value of the fiber's current run.
+pub fn Cord.plugin<P, V, M>(c: Cord<P, V, M>, id: FiberId) -> Option<view P> {
+    if !is_live(c, id) { return .None }
+    c.fibers[id.slot.to_u64()].plugin.get_view(0)
+}
+
+/// The name, state, missing services and last failure of a fiber.
+pub fn Cord.info<P, V, M>(c: Cord<P, V, M>, id: FiberId) -> Option<FiberInfo> {
+    if !is_live(c, id) { return .None }
+    let f = c.fibers[id.slot.to_u64()]
+    let missing: Vec<str> = []
+    for e in f.edges {
+        if current(c, e.place) == 0 { missing.push(c.names[e.name.to_u64()].clone()) }
+    }
+    .Some(FiberInfo { id, name: f.name.clone(), state: f.state, missing, failure: f.failure.clone() })
+}
+
+/// Every fiber, oldest first.
+pub fn Cord.fibers<P, V, M>(c: Cord<P, V, M>) -> Vec<FiberInfo> {
+    let ids: Vec<FiberId> = []
+    for i in 1..c.fibers.len() {
+        if c.fibers[i].serial != 0 { ids.push(FiberId { slot: i.to_u32(), serial: c.fibers[i].serial }) }
+    }
+    ids.sort_by { a, b => a.serial.cmp(b.serial) }
+    let out: Vec<FiberInfo> = []
+    for id in ids {
+        if c.info(id) is .Some(info) { out.push(info.clone()) }
+    }
+    out
+}
+
+/// True when there's no step to take and no job is open.
+pub fn Cord.is_idle<P, V, M>(c: Cord<P, V, M>) -> bool {
+    c.hot.is_empty() && c.head == c.queue.len() && c.open_jobs == 0
+}
+
+/// Keeps a log of up to `limit` changes for `changes` to collect. Zero turns it off.
+pub fn Cord.watch<P, V, M>(mut c: Cord<P, V, M>, limit: u64) { c.log_limit = limit }
+
+/// Takes the log. The number counts the changes that didn't fit since the last call.
+pub fn Cord.changes<P, V, M>(mut c: Cord<P, V, M>) -> (Vec<Change>, u64) {
+    let missed = c.log_missed
+    c.log_missed = 0
+    (std.mem.take(mut c.log), missed)
+}
+
+// Internals
+
+priv fn one<T>(move x: T) -> Vec<T> {
+    let out: Vec<T> = []
+    out.push(move x)
+    out
+}
+
+priv fn next_serial<P, V, M>(mut c: Cord<P, V, M>) -> u64 {
+    c.clock += 1
+    c.clock
+}
+
+priv fn is_live<P, V, M>(c: Cord<P, V, M>, id: FiberId) -> bool {
+    let i = id.slot.to_u64()
+    id.serial != 0 && i < c.fibers.len() && c.fibers[i].serial == id.serial
+}
+
+priv fn accepts<P, V, M>(c: Cord<P, V, M>, cx: Context) -> bool {
+    if !is_live(c, cx.fiber) { return false }
+    let i = cx.fiber.slot.to_u64()
+    c.fibers[i].open && c.fibers[i].run == cx.run
+}
+
+priv fn check_open<P, V, M>(c: Cord<P, V, M>, cx: Context) fails { Error } {
+    if !accepts(c, cx) { fail .Closed }
+}
+
+priv fn check_staying<P, V, M>(c: Cord<P, V, M>, id: FiberId) fails { Error } {
+    if id.slot == 0 || !is_live(c, id) || c.fibers[id.slot.to_u64()].leaving { fail .Gone }
+}
+
+priv fn intern<P, V, M>(mut c: Cord<P, V, M>, name: str) -> u32 {
+    if c.ids.get_cloned(name) is .Some(id) { return id }
+    let id = c.names.len().to_u32()
+    c.names.push(name.clone())
+    c.events.push([])
+    c.ids.insert(name.clone(), id)
+    id
+}
+
+/// The realm a name leads to. Zero is the realm everyone shares by default.
+priv fn realm_of(realms: Vec<(u32, u64)>, name: u32) -> u64 {
+    for r in realms { if r.0 == name { return r.1 } }
+    0
+}
+
+/// The serial of the visible publication in a slot, or zero.
+priv fn current<P, V, M>(c: Cord<P, V, M>, place: u32) -> u64 {
+    let at = c.places[place.to_u64()].entry
+    if at == NONE { return 0 }
+    if c.entries[at.to_u64()].live { c.entries[at.to_u64()].serial } else { 0 }
+}
+
+priv fn admit<P, V, M>(mut c: Cord<P, V, M>, move path: Vec<u64>, move realms: Vec<(u32, u64)>, move spec: Spec<P>) -> FiberId {
+    let Spec { plugin, name, uses } = move spec
+    let slot = (try c.free_fibers.pop()).ok() ?? c.fibers.len().to_u32()
+    let serial = next_serial(mut c)
+    let edges: Vec<Edge> = []
+    for service in uses {
+        let id = intern(mut c, service)
+        let known = false
+        for e in edges { if e.name == id { known = true } }
+        if !known {
+            let place = open_place(mut c, id, realm_of(realms, id))
+            c.places[place.to_u64()].users.push(slot)
+            edges.push(Edge { name: id, place, entry: NONE, bound: 0 })
+        }
+    }
+    path.push(serial)
+    let nobody = FiberId { slot: 0, serial: 0 }
+    let f: Fiber<P> = Fiber {
+        serial, name: move name, plugin: one(move plugin), update: [], edges: move edges
+        state: .Pending, run: 0, open: false, holding: false, busy: false, queued: false
+        leaving: false, stale: false, broken: false, failure: "", path: move path
+        realms: move realms, tail: NONE, held: 0, owned_by: NONE, after: nobody, successor: nobody
+    }
+    if slot.to_u64() == c.fibers.len() { c.fibers.push(move f) } else { c.fibers[slot.to_u64()] = move f }
+    wake(mut c, slot)
+    FiberId { slot, serial }
+}
+
+priv fn find_place<P, V, M>(c: Cord<P, V, M>, name: u32, realm: u64) -> u32 {
+    if c.place_ids.get_cloned((name, realm)) is .Some(at) { at } else { NONE }
+}
+
+priv fn open_place<P, V, M>(mut c: Cord<P, V, M>, name: u32, realm: u64) -> u32 {
+    let known = find_place(c, name, realm)
+    if known != NONE { return known }
+    let at = (try c.free_places.pop()).ok() ?? c.places.len().to_u32()
+    let place = Place { name, realm, entry: NONE, users: [] }
+    if at.to_u64() == c.places.len() { c.places.push(move place) } else { c.places[at.to_u64()] = move place }
+    c.place_ids.insert((name, realm), at)
+    at
+}
+
+/// Drops a slot nobody fills or uses, so short-lived realms leave nothing behind.
+priv fn prune_place<P, V, M>(mut c: Cord<P, V, M>, at: u32) {
+    let i = at.to_u64()
+    if c.places[i].entry != NONE || !c.places[i].users.is_empty() { return }
+    let _ = c.place_ids.remove((c.places[i].name, c.places[i].realm))
+    c.free_places.push(at)
+}
+
+/// Puts a fiber in line, once.
+priv fn wake<P, V, M>(mut c: Cord<P, V, M>, slot: u32) {
+    let i = slot.to_u64()
+    if slot == 0 || c.fibers[i].queued { return }
+    c.fibers[i].queued = true
+    c.queue.push(slot)
+}
+
+/// Puts a fiber at the front, so one fiber finishes before the next one begins.
+priv fn wake_first<P, V, M>(mut c: Cord<P, V, M>, slot: u32) {
+    let i = slot.to_u64()
+    if slot == 0 || c.fibers[i].queued { return }
+    c.fibers[i].queued = true
+    c.hot.push(slot)
+}
+
+priv fn note<P, V, M>(mut c: Cord<P, V, M>, move change: Change) {
+    if c.log.len() < c.log_limit { c.log.push(move change) } else { c.log_missed += 1 }
+}
+
+priv fn move_to<P, V, M>(mut c: Cord<P, V, M>, slot: u32, to: State) {
+    let i = slot.to_u64()
+    let from = c.fibers[i].state
+    c.fibers[i].state = to
+    if c.log_limit > 0 {
+        let id = FiberId { slot, serial: c.fibers[i].serial }
+        note(mut c, .Moved { fiber: id, name: c.fibers[i].name.clone(), from, to })
+    }
+}
+
+/// Adds an obligation to the run behind an open context.
+priv fn attach<P, V, M>(mut c: Cord<P, V, M>, cx: Context, kind: Kind) -> u32 {
+    let owner = cx.fiber.slot
+    let slot = (try c.free_entries.pop()).ok() ?? c.entries.len().to_u32()
+    let prev = c.fibers[owner.to_u64()].tail
+    let serial = next_serial(mut c)
+    let e: Entry<V, M> = Entry { serial, kind, owner, prev, next: NONE }
+    if slot.to_u64() == c.entries.len() { c.entries.push(move e) } else { c.entries[slot.to_u64()] = move e }
+    if prev != NONE { c.entries[prev.to_u64()].next = slot }
+    c.fibers[owner.to_u64()].tail = slot
+    slot
+}
+
+/// Takes an obligation out of its run and frees it.
+priv fn detach<P, V, M>(mut c: Cord<P, V, M>, slot: u32) {
+    let i = slot.to_u64()
+    let prev = c.entries[i].prev
+    let next = c.entries[i].next
+    if prev != NONE { c.entries[prev.to_u64()].next = next }
+    if next != NONE { c.entries[next.to_u64()].prev = prev } else { c.fibers[c.entries[i].owner.to_u64()].tail = prev }
+    c.entries[i].kind = .Free
+    c.entries[i].serial = 0
+    c.entries[i].value = .None
+    c.entries[i].msg = .None
+    c.free_entries.push(slot)
+}
+
+priv fn holds<P, V, M>(c: Cord<P, V, M>, slot: u32, serial: u64, kind: Kind) -> bool {
+    let i = slot.to_u64()
+    serial != 0 && i < c.entries.len() && c.entries[i].serial == serial && c.entries[i].kind == kind
+}

@@ -1,0 +1,98 @@
+namespace spinalcord
+
+/// Fires once at `at`. Times are plain numbers from a clock you choose; the cord never reads one.
+pub fn Cord.after<P, V, M>(mut c: Cord<P, V, M>, cx: Context, at: u64, move msg: M) -> TimerId fails { Error } {
+    check_open(c, cx)?
+    arm(mut c, cx, at, 0, move msg)
+}
+
+/// Fires at `start + period`, then every `period`. A late `tick` fires it once, not once for every
+/// time it missed, and the rhythm doesn't shift.
+pub fn Cord.every<P, V, M>(mut c: Cord<P, V, M>, cx: Context, start: u64, period: u64, move msg: M) -> TimerId fails { Error } {
+    if period == 0 { fail .ZeroPeriod }
+    check_open(c, cx)?
+    arm(mut c, cx, start.saturating_add(period), period, move msg)
+}
+
+/// Stops a timer. Answers `false` when it was already gone.
+pub fn Cord.cancel<P, V, M>(mut c: Cord<P, V, M>, id: TimerId) -> bool {
+    if !holds(c, id.slot, id.serial, .Timer) { return false }
+    detach(mut c, id.slot)
+    true
+}
+
+/// When to call `tick` next, or `.None` without timers.
+pub fn Cord.deadline<P, V, M>(mut c: Cord<P, V, M>) -> Option<u64> {
+    drop_dead_timers(mut c)
+    if c.timers.is_empty() { .None } else { .Some(c.timers[0].0) }
+}
+
+/// The next timer that is due, earliest first. Call it until it answers `.None`.
+pub fn Cord.tick<P, V, M: std.Clone + std.Storable>(mut c: Cord<P, V, M>, now: u64) -> Option<Call<M>> {
+    drop_dead_timers(mut c)
+    if c.timers.is_empty() || c.timers[0].0 > now { return .None }
+    let top = pop_timer(mut c)
+    let i = top.2.to_u64()
+    let owner = c.entries[i].owner
+    let fiber = FiberId { slot: owner, serial: c.fibers[owner.to_u64()].serial }
+    let period = c.entries[i].period
+    if period == 0 {
+        let msg = std.mem.replace(mut c.entries[i].msg, .None)
+        detach(mut c, top.2)
+        if msg is .Some(m) { return .Some(Call { fiber, msg: m }) }
+        return .None
+    }
+    let next = top.0.saturating_add(((now - top.0) / period).saturating_mul(period)).saturating_add(period)
+    push_timer(mut c, (next, top.1, top.2))
+    if c.entries[i].msg.clone() is .Some(m) { .Some(Call { fiber, msg: m }) } else { .None }
+}
+
+// A binary heap of (time, serial, entry). Cancelled timers stay until they reach the top, or until
+// they are more than half of the heap.
+
+priv fn arm<P, V, M>(mut c: Cord<P, V, M>, cx: Context, at: u64, period: u64, move msg: M) -> TimerId {
+    let slot = attach(mut c, cx, .Timer)
+    let serial = c.entries[slot.to_u64()].serial
+    c.entries[slot.to_u64()].period = period
+    c.entries[slot.to_u64()].msg = .Some(move msg)
+    if c.timers.len() > 64 && c.timers.len() > 2 * (c.entries.len() - c.free_entries.len()) { compact_timers(mut c) }
+    push_timer(mut c, (at, serial, slot))
+    TimerId { slot, serial }
+}
+
+priv fn compact_timers<P, V, M>(mut c: Cord<P, V, M>) {
+    let old = std.mem.take(mut c.timers)
+    for t in old { if holds(c, t.2, t.1, .Timer) { push_timer(mut c, t) } }
+}
+
+priv fn drop_dead_timers<P, V, M>(mut c: Cord<P, V, M>) {
+    while !c.timers.is_empty() && !holds(c, c.timers[0].2, c.timers[0].1, .Timer) { let _ = pop_timer(mut c) }
+}
+
+priv fn sooner(a: (u64, u64, u32), b: (u64, u64, u32)) -> bool { a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) }
+
+priv fn push_timer<P, V, M>(mut c: Cord<P, V, M>, t: (u64, u64, u32)) {
+    c.timers.push(t)
+    let i = c.timers.len() - 1
+    while i > 0 && sooner(c.timers[i], c.timers[(i - 1) / 2]) {
+        c.timers.swap(i, (i - 1) / 2)
+        i = (i - 1) / 2
+    }
+}
+
+priv fn pop_timer<P, V, M>(mut c: Cord<P, V, M>) -> (u64, u64, u32) {
+    let top = c.timers[0]
+    let last = c.timers.len() - 1
+    c.timers.swap(0, last)
+    c.timers.truncate(last)
+    let i: u64 = 0
+    while true {
+        let best = i
+        if 2 * i + 1 < last && sooner(c.timers[2 * i + 1], c.timers[best]) { best = 2 * i + 1 }
+        if 2 * i + 2 < last && sooner(c.timers[2 * i + 2], c.timers[best]) { best = 2 * i + 2 }
+        if best == i { break }
+        c.timers.swap(i, best)
+        i = best
+    }
+    top
+}

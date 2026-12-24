@@ -1,0 +1,7 @@
+/// The same cases as cordis-core's `runtime_paths` benchmark.
+Package {
+    name: "bench"
+    entry: "bench.main"
+    deps: [Dep { name: "spinalcord" }]
+    caps: [.Stdio, .Clock]
+}

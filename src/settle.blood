@@ -1,0 +1,259 @@
+namespace spinalcord
+
+/// The next job for your code, or `.None` when nothing can move until you finish an open job or
+/// change something. Several jobs can be open at once, one per fiber: run them wherever you like.
+pub fn Cord.next<P: std.Clone + std.Storable, V, M: std.Storable>(mut c: Cord<P, V, M>) -> Option<Step<P, M>> {
+    while pull(mut c) is .Some(slot) {
+        if advance(mut c, slot) is .Some(step) { return .Some(move step) }
+    }
+    .None
+}
+
+/// Finishes a job that went well.
+pub fn Cord.done<P, V, M>(mut c: Cord<P, V, M>, move ticket: Ticket) {
+    let Ticket { slot, serial } = move ticket
+    finish(mut c, slot, serial)
+    if c.fibers[slot.to_u64()].state is .Starting { started(mut c, slot) }
+    wake_first(mut c, slot)
+}
+
+/// Finishes a job that went wrong. A failed start is cleaned up and the fiber becomes `Failed`. A
+/// failed cleanup is logged and the remaining cleanups still run.
+pub fn Cord.fail<P, V, M>(mut c: Cord<P, V, M>, move ticket: Ticket, move why: str) {
+    let Ticket { slot, serial } = move ticket
+    let i = slot.to_u64()
+    finish(mut c, slot, serial)
+    let id = FiberId { slot, serial }
+    let starting = c.fibers[i].state is .Starting
+    if c.log_limit > 0 {
+        let name = c.fibers[i].name.clone()
+        if starting { note(mut c, .StartFailed { fiber: id, name, why: why.clone() }) } else { note(mut c, .CleanupFailed { fiber: id, name, why: why.clone() }) }
+    }
+    if starting {
+        c.fibers[i].broken = true
+        c.fibers[i].failure = move why
+        close(mut c, slot)
+    }
+    wake_first(mut c, slot)
+}
+
+/// Runs jobs one after another until nothing is left to do. A job that returns `.Err` counts as
+/// failed; the rest go on.
+@inline
+pub fn Cord.settle<P: std.Clone + std.Storable, V, M: std.Storable, E: Show>(mut c: Cord<P, V, M>, run: (mut Cord<P, V, M>, move Job<P, M>) -> Result<(), E>) {
+    while c.next() is .Some(step) {
+        let Step { ticket, job } = move step
+        match run(mut c, move job) {
+            .Ok(_) => c.done(move ticket),
+            .Err(e) => c.fail(move ticket, "$e"),
+        }
+    }
+}
+
+priv fn finish<P, V, M>(mut c: Cord<P, V, M>, slot: u32, serial: u64) {
+    // A ticket names a fiber that can't go away while the job is open, so only a ticket from
+    // another cord can miss.
+    assert is_live(c, FiberId { slot, serial }) && c.fibers[slot.to_u64()].busy
+    c.fibers[slot.to_u64()].busy = false
+    c.open_jobs -= 1
+}
+
+priv fn pull<P, V, M>(mut c: Cord<P, V, M>) -> Option<u32> {
+    let slot: u32 = NONE
+    if (try c.hot.pop()).ok() is .Some(s) { slot = s } else {
+        if c.head == c.queue.len() { return .None }
+        slot = c.queue[c.head]
+        c.head += 1
+        if c.head == c.queue.len() {
+            c.queue.clear()
+            c.head = 0
+        } else if c.head > 64 && c.head * 2 > c.queue.len() {
+            c.queue = c.queue.slice(c.head, c.queue.len())
+            c.head = 0
+        }
+    }
+    c.fibers[slot.to_u64()].queued = false
+    .Some(slot)
+}
+
+/// Moves one fiber as far as it goes without your code.
+priv fn advance<P: std.Clone + std.Storable, V, M: std.Storable>(mut c: Cord<P, V, M>, slot: u32) -> Option<Step<P, M>> {
+    let i = slot.to_u64()
+    while c.fibers[i].serial != 0 && !c.fibers[i].busy {
+        match c.fibers[i].state {
+            .Pending => {
+                if c.fibers[i].leaving {
+                    remove(mut c, slot)
+                    return .None
+                }
+                if is_live(c, c.fibers[i].after) || !is_ready(c, slot) { return .None }
+                return .Some(begin(mut c, slot))
+            },
+            .Failed => {
+                if !c.fibers[i].leaving && !c.fibers[i].stale && !has_drifted(c, slot) { return .None }
+                move_to(mut c, slot, .Pending)
+            },
+            .Active => {
+                if !must_stop(c, slot) { return .None }
+                close(mut c, slot)
+            },
+            .Stopping => {
+                // Whoever uses this fiber's services cleans up first.
+                if c.fibers[i].held > 0 { return .None }
+                let tail = c.fibers[i].tail
+                if tail == NONE { rest(mut c, slot) } else {
+                    if c.entries[tail.to_u64()].kind is .Child {
+                        // `remove` detaches the entry and wakes this fiber.
+                        let child = c.entries[tail.to_u64()].child
+                        let _ = c.dispose(child)
+                        return .None
+                    }
+                    let msg = undo(mut c, tail)
+                    if msg is .Some(m) { return .Some(job(mut c, slot, .Undo { cx: context_of(c, slot), msg: m })) }
+                }
+            },
+            .Starting | .Gone => return .None,
+        }
+    }
+    .None
+}
+
+priv fn context_of<P, V, M>(c: Cord<P, V, M>, slot: u32) -> Context {
+    let f = c.fibers[slot.to_u64()]
+    Context { fiber: FiberId { slot, serial: f.serial }, run: f.run, path: f.path.clone(), realms: f.realms.clone() }
+}
+
+priv fn job<P, V, M>(mut c: Cord<P, V, M>, slot: u32, move job: Job<P, M>) -> Step<P, M> {
+    c.fibers[slot.to_u64()].busy = true
+    c.open_jobs += 1
+    Step { ticket: Ticket { slot, serial: c.fibers[slot.to_u64()].serial }, job }
+}
+
+priv fn is_ready<P, V, M>(c: Cord<P, V, M>, slot: u32) -> bool {
+    for e in c.fibers[slot.to_u64()].edges { if current(c, e.place) == 0 { return false } }
+    true
+}
+
+/// True when a service isn't the one the last run started with.
+priv fn has_drifted<P, V, M>(c: Cord<P, V, M>, slot: u32) -> bool {
+    for e in c.fibers[slot.to_u64()].edges { if current(c, e.place) != e.bound { return true } }
+    false
+}
+
+priv fn must_stop<P, V, M>(c: Cord<P, V, M>, slot: u32) -> bool {
+    let i = slot.to_u64()
+    c.fibers[i].leaving || c.fibers[i].stale || has_drifted(c, slot)
+}
+
+/// Opens a new run and holds the services it uses until the run is cleaned up.
+priv fn begin<P: std.Clone + std.Storable, V, M: std.Storable>(mut c: Cord<P, V, M>, slot: u32) -> Step<P, M> {
+    let i = slot.to_u64()
+    for k in 0..c.fibers[i].edges.len() {
+        let edge = c.fibers[i].edges[k]
+        let entry = c.places[edge.place.to_u64()].entry
+        let e = entry.to_u64()
+        c.fibers[i].edges[k].entry = entry
+        c.fibers[i].edges[k].bound = c.entries[e].serial
+        c.entries[e].users += 1
+        c.fibers[c.entries[e].owner.to_u64()].held += 1
+    }
+    let run = next_serial(mut c)
+    if !c.fibers[i].update.is_empty() { c.fibers[i].plugin = std.mem.take(mut c.fibers[i].update) }
+    c.fibers[i].run = run
+    c.fibers[i].open = true
+    c.fibers[i].holding = true
+    c.fibers[i].stale = false
+    c.fibers[i].broken = false
+    c.fibers[i].failure = ""
+    move_to(mut c, slot, .Starting)
+    let cx = context_of(c, slot)
+    job(mut c, slot, .Start { cx, plugin: c.fibers[i].plugin[0].clone() })
+}
+
+/// The start went well: show its services, unless it has to stop again anyway.
+priv fn started<P, V, M>(mut c: Cord<P, V, M>, slot: u32) {
+    if must_stop(c, slot) {
+        close(mut c, slot)
+        return
+    }
+    move_to(mut c, slot, .Active)
+    let at = c.fibers[slot.to_u64()].tail
+    while at != NONE {
+        if c.entries[at.to_u64()].kind is .Service { reveal(mut c, at) }
+        at = c.entries[at.to_u64()].prev
+    }
+}
+
+/// Closes a run: no new registrations, and its services disappear from lookups.
+priv fn close<P, V, M>(mut c: Cord<P, V, M>, slot: u32) {
+    c.fibers[slot.to_u64()].open = false
+    move_to(mut c, slot, .Stopping)
+    let at = c.fibers[slot.to_u64()].tail
+    while at != NONE {
+        let before = c.entries[at.to_u64()].prev
+        if c.entries[at.to_u64()].kind is .Service { hide(mut c, at) }
+        at = before
+    }
+}
+
+/// Takes the newest obligation off a run. Only a cleanup leaves work for your code.
+priv fn undo<P, V, M: std.Storable>(mut c: Cord<P, V, M>, at: u32) -> Option<M> {
+    let i = at.to_u64()
+    let msg: Option<M> = .None
+    match c.entries[i].kind {
+        .Cleanup => { msg = std.mem.replace(mut c.entries[i].msg, .None) },
+        .Listener => unlist(mut c, at),
+        _ => {},
+    }
+    detach(mut c, at)
+    msg
+}
+
+/// Everything is cleaned up: let go of the services and choose what comes next.
+priv fn rest<P, V, M>(mut c: Cord<P, V, M>, slot: u32) {
+    let i = slot.to_u64()
+    release(mut c, slot)
+    c.fibers[i].run = 0
+    let next: State = if c.fibers[i].broken { .Failed } else { .Pending }
+    move_to(mut c, slot, next)
+}
+
+priv fn release<P, V, M>(mut c: Cord<P, V, M>, slot: u32) {
+    let i = slot.to_u64()
+    if !c.fibers[i].holding { return }
+    c.fibers[i].holding = false
+    for k in 0..c.fibers[i].edges.len() {
+        let at = c.fibers[i].edges[k].entry
+        let e = at.to_u64()
+        let owner = c.entries[e].owner
+        c.fibers[i].edges[k].entry = NONE
+        c.entries[e].users -= 1
+        c.fibers[owner.to_u64()].held -= 1
+        if c.entries[e].users == 0 && !c.entries[e].live { detach(mut c, at) }
+        if c.fibers[owner.to_u64()].held == 0 { wake_first(mut c, owner) }
+    }
+}
+
+/// Forgets a fiber that has nothing left to clean up.
+priv fn remove<P, V, M>(mut c: Cord<P, V, M>, slot: u32) {
+    let i = slot.to_u64()
+    for k in 0..c.fibers[i].edges.len() {
+        let edge = c.fibers[i].edges[k]
+        let p = edge.place.to_u64()
+        if c.places[p].users.find_index({ x => x == slot }) is .Some(at) { let _ = try c.places[p].users.swap_remove(at) }
+        prune_place(mut c, edge.place)
+    }
+    move_to(mut c, slot, .Gone)
+    let owned_by = c.fibers[i].owned_by
+    let successor = c.fibers[i].successor
+    c.fibers[i].serial = 0
+    c.fibers[i].plugin = []
+    c.fibers[i].update = []
+    c.free_fibers.push(slot)
+    if is_live(c, successor) { wake_first(mut c, successor.slot) }
+    if owned_by != NONE {
+        let owner = c.entries[owned_by.to_u64()].owner
+        detach(mut c, owned_by)
+        wake_first(mut c, owner)
+    }
+}

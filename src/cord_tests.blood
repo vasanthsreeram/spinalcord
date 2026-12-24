@@ -1,0 +1,443 @@
+namespace spinalcord
+
+// Plugins in these tests are small scripts, so one runner covers them all.
+
+@derive(Eq, Show)
+priv enum Act { Offer(str, u64), Listen(str, u64), Later(u64), Every(u64, u64), Clean(u64), Child(str), Break }
+
+priv fn script(name: str, move acts: Vec<Act>) -> Spec<Vec<Act>> { Spec.new(name.clone(), move acts) }
+
+priv fn named(c: Cord<Vec<Act>, u64, u64>, id: FiberId) -> str {
+    match c.info(id) { .Some(i) => i.name.clone(), .None => "?" }
+}
+
+/// Starts a script or notes a cleanup. Cleanup 13 fails.
+priv fn play(mut c: Cord<Vec<Act>, u64, u64>, job: Job<Vec<Act>, u64>, mut seen: Vec<str>) -> Result<(), str> {
+    match job {
+        .Start { cx, plugin } => {
+            seen.push("+${named(c, cx.fiber())}")
+            for a in plugin {
+                match a {
+                    .Offer(name, v) => { let _ = try c.publish(cx, name, v) },
+                    .Listen(event, m) => { let _ = try c.on(cx, event, m) },
+                    .Later(m) => { let _ = try c.after(cx, 10, m) },
+                    .Every(p, m) => { let _ = try c.every(cx, 0, p, m) },
+                    .Clean(m) => { let _ = try c.cleanup(cx, m) },
+                    .Child(name) => { let _ = try c.spawn_child(cx, script(name, [Act.Clean(1)])) },
+                    .Break => return .Err("broken"),
+                }
+            }
+        },
+        .Undo { cx, msg } => {
+            seen.push("-${named(c, cx.fiber())}$msg")
+            if msg == 13 { return .Err("unlucky") }
+        },
+    }
+    .Ok(())
+}
+
+/// Settles and answers what happened, as one line.
+priv fn run(mut c: Cord<Vec<Act>, u64, u64>) -> str {
+    let seen: Vec<str> = []
+    c.settle { mut c, move job => play(mut c, job, mut seen) }
+    assert c.is_idle()
+    std.text.join(seen, " ")
+}
+
+test "a plugin starts, and its cleanups run newest first" {
+    let c: Cord<Vec<Act>, u64, u64> = Cord.new()
+    let id = c.spawn(c.root(), script("a", [.Clean(1), .Clean(2), .Clean(3)]))?
+    assert c.state(id) is .Pending
+    assert run(mut c) == "+a"
+    assert c.state(id) is .Active
+    assert c.dispose(id) && !c.dispose(id)
+    assert run(mut c) == "-a3 -a2 -a1"
+    assert c.state(id) is .Gone && c.fibers().is_empty()
+}
+
+test "a plugin waits for its services and starts as soon as they are there" {
+    let c: Cord<Vec<Act>, u64, u64> = Cord.new()
+    let web = c.spawn(c.root(), script("web", []).using("db").using("cache"))?
+    assert run(mut c) == ""
+    assert c.info(web) is .Some(i) && i.missing == ["db", "cache"]
+    let _ = c.spawn(c.root(), script("db", [.Offer("db", 1)]))?
+    assert run(mut c) == "+db"
+    assert c.info(web) is .Some(j) && j.missing == ["cache"]
+    let _ = c.spawn(c.root(), script("cache", [.Offer("cache", 2)]))?
+    assert run(mut c) == "+cache +web"
+}
+
+test "users are fully cleaned up before the service they use" {
+    let c: Cord<Vec<Act>, u64, u64> = Cord.new()
+    let db = c.spawn(c.root(), script("db", [.Clean(1), .Offer("db", 7)]))?
+    let _ = c.spawn(c.root(), script("web", [.Clean(2), .Offer("web", 8), .Clean(3)]).using("db"))?
+    let _ = c.spawn(c.root(), script("bot", [.Clean(4)]).using("web"))?
+    assert run(mut c) == "+db +web +bot"
+    c.restart(db)?
+    assert run(mut c) == "-bot4 -web3 -web2 -db1 +db +web +bot"
+}
+
+test "a cleanup still sees the services its plugin started with" {
+    let c: Cord<Vec<Act>, u64, u64> = Cord.new()
+    let offer = c.publish(c.root(), "db", 7)?
+    let _ = c.spawn(c.root(), script("web", [.Clean(1)]).using("db"))?
+    let _ = run(mut c)
+    assert c.withdraw(offer) && !c.withdraw(offer)
+    assert c.service(c.root(), "db") is .None
+    let _ = c.publish(c.root(), "db", 8)?
+    let seen: Vec<u64> = []
+    c.settle { mut c, move job =>
+        match job { .Start { cx, .. } | .Undo { cx, .. } => { if c.service(cx, "db") is .Some(v) { seen.push(v.to_owned()) } } }
+        Result<(), str>.Ok(())
+    }
+    assert seen == [7, 8]
+}
+
+test "a service is hidden until its plugin has started" {
+    let c: Cord<Vec<Act>, u64, u64> = Cord.new()
+    let _ = c.spawn(c.root(), script("db", []))?
+    let .Some(step) = c.next() else { fail Error.Gone }
+    let Step { ticket, job } = move step
+    if job is .Start { cx, .. } {
+        let _ = try c.publish(cx, "db", 1)
+        assert (try c.publish(c.root(), "db", 2)) is .Err(.Taken(_))
+    }
+    assert c.service(c.root(), "db") is .None
+    c.done(move ticket)
+    assert c.service(c.root(), "db") is .Some(_)
+}
+
+test "a failed start is rolled back and tried again when a service changes" {
+    let c: Cord<Vec<Act>, u64, u64> = Cord.new()
+    let offer = c.publish(c.root(), "db", 1)?
+    let id = c.spawn(c.root(), script("a", [.Clean(1), .Clean(2), .Break]).using("db"))?
+    assert run(mut c) == "+a -a2 -a1"
+    assert c.info(id) is .Some(i) && i.state is .Failed && i.failure == "broken"
+    let _ = c.publish(c.root(), "other", 1)?
+    assert run(mut c) == ""
+    let _ = c.withdraw(offer)
+    assert run(mut c) == ""
+    assert c.state(id) is .Pending
+    let _ = c.publish(c.root(), "db", 2)?
+    assert run(mut c) == "+a -a2 -a1"
+    c.restart(id)?
+    assert run(mut c) == "+a -a2 -a1"
+    c.update(id, [.Clean(5)])?
+    assert run(mut c) == "+a"
+    assert c.state(id) is .Active
+}
+
+test "a failed cleanup doesn't stop the others" {
+    let c: Cord<Vec<Act>, u64, u64> = Cord.new()
+    c.watch(100)
+    let id = c.spawn(c.root(), script("a", [.Clean(1), .Clean(13), .Clean(3)]))?
+    let _ = run(mut c)
+    let _ = c.dispose(id)
+    assert run(mut c) == "-a3 -a13 -a1"
+    let (log, missed) = c.changes()
+    assert missed == 0
+    let failures: u64 = 0
+    for x in log { if x is .CleanupFailed { why, .. } { if why == "unlucky" { failures += 1 } } }
+    assert failures == 1
+}
+
+test "update keeps the id and replace doesn't" {
+    let c: Cord<Vec<Act>, u64, u64> = Cord.new()
+    let id = c.spawn(c.root(), script("a", [.Clean(1)]))?
+    let _ = run(mut c)
+    c.update(id, [.Clean(2)])?
+    assert c.plugin(id) is .Some(p) && p == [Act.Clean(1)]
+    assert run(mut c) == "-a1 +a"
+    assert c.plugin(id) is .Some(q) && q == [Act.Clean(2)]
+    let new = c.replace(id, script("b", [.Clean(3)]))?
+    assert new != id && c.state(new) is .Pending
+    assert run(mut c) == "-a2 +b"
+    assert c.state(id) is .Gone && c.state(new) is .Active
+    assert (try c.restart(id)) is .Err(.Gone)
+}
+
+test "a child stops with its owner, in cleanup order" {
+    let c: Cord<Vec<Act>, u64, u64> = Cord.new()
+    let id = c.spawn(c.root(), script("a", [.Clean(5), .Child("kid"), .Clean(6)]))?
+    assert run(mut c) == "+a +kid"
+    c.restart(id)?
+    assert run(mut c) == "-a6 -kid1 -a5 +a +kid"
+    let kid = c.fibers()[1].id
+    let next = c.replace(kid, script("kid2", [.Clean(9)]))?
+    assert run(mut c) == "-kid1 +kid2"
+    let _ = c.dispose(id)
+    assert run(mut c) == "-a6 -kid29 -a5"
+    assert c.state(next) is .Gone
+}
+
+test "shutdown stops everything, newest first" {
+    let c: Cord<Vec<Act>, u64, u64> = Cord.new()
+    let _ = c.spawn(c.root(), script("a", [.Clean(1)]))?
+    let _ = c.spawn(c.root(), script("b", [.Clean(1), .Clean(2)]))?
+    let _ = c.spawn(c.root(), script("c", [.Clean(1)]))?
+    let _ = run(mut c)
+    c.shutdown()
+    assert run(mut c) == "-c1 -b2 -b1 -a1"
+    assert c.fibers().is_empty()
+}
+
+test "a plugin can dispose itself while it starts" {
+    let c: Cord<Vec<Act>, u64, u64> = Cord.new()
+    let id = c.spawn(c.root(), script("a", []))?
+    c.settle { mut c, move job =>
+        if job is .Start { cx, .. } {
+            let _ = try c.cleanup(cx, 1)
+            assert c.dispose(cx.fiber())
+        }
+        Result<(), str>.Ok(())
+    }
+    assert c.state(id) is .Gone
+}
+
+test "an old context can't register anything" {
+    let c: Cord<Vec<Act>, u64, u64> = Cord.new()
+    let id = c.spawn(c.root(), script("a", []))?
+    let _ = run(mut c)
+    let .Some(old) = c.context(id) else { fail Error.Gone }
+    c.restart(id)?
+    let _ = run(mut c)
+    assert (try c.cleanup(old, 1)) is .Err(.Closed)
+    assert (try c.on(old, "x", 1)) is .Err(.Closed)
+    assert (try c.publish(old, "x", 1)) is .Err(.Closed)
+    assert (try c.after(old, 1, 1)) is .Err(.Closed)
+    assert (try c.spawn(old, script("b", []))) is .Err(.Closed)
+}
+
+test "cords with different tags don't accept each other's ids" {
+    let a: Cord<Vec<Act>, u64, u64> = Cord.tagged(1)
+    let b: Cord<Vec<Act>, u64, u64> = Cord.tagged(2)
+    let id = a.spawn(a.root(), script("a", []))?
+    let _ = b.spawn(b.root(), script("b", []))?
+    assert b.state(id) is .Gone && !b.dispose(id)
+    assert (try b.cleanup(a.root(), 1)) is .Err(.Closed)
+    let realm = a.new_realm()
+    assert (try b.place(b.root(), "db", realm)) is .Err(.ForeignRealm)
+}
+
+test "realms keep services apart, without fallback" {
+    let c: Cord<Vec<Act>, u64, u64> = Cord.new()
+    let root = c.root()
+    let _ = c.publish(root, "db", 1)?
+    let one = c.isolate(root, "db")
+    assert c.service(one, "db") is .None
+    let _ = c.publish(one, "db", 2)?
+    let shared = c.new_realm()
+    let two = c.place(root, "db", shared)?
+    let three = c.place(root, "db", shared)?
+    let _ = c.publish(two, "db", 3)?
+    assert c.service(root, "db") is .Some(a) && a == 1
+    assert c.service(one, "db") is .Some(b) && b == 2
+    assert c.service(three, "db") is .Some(d) && d == 3
+    let _ = c.publish(one, "cache", 4)?
+    assert c.service(root, "cache") is .Some(e) && e == 4
+}
+
+test "edit_service changes a service without restarting its users" {
+    let c: Cord<Vec<Act>, u64, u64> = Cord.new()
+    let _ = c.publish(c.root(), "db", 1)?
+    let _ = c.spawn(c.root(), script("web", []).using("db"))?
+    let _ = run(mut c)
+    assert c.edit_service(c.root(), "db", { mut v => v += 1 }) is .Some(_)
+    assert c.edit_service(c.root(), "nope", { mut v => v += 1 }) is .None
+    assert run(mut c) == ""
+    assert c.service(c.root(), "db") is .Some(v) && v == 2
+}
+
+test "events follow scopes" {
+    let c: Cord<Vec<Act>, u64, u64> = Cord.new()
+    let root = c.root()
+    let a = c.child_scope(root)
+    let b = c.child_scope(root)
+    let deep = c.child_scope(a)
+    let _ = c.on(root, "hi", 1)?
+    let _ = c.on(a, "hi", 2)?
+    let _ = c.on(b, "hi", 3)?
+    let _ = c.on(deep, "hi", 4)?
+    let _ = c.on_with(b, "hi", 5, ListenOptions { global: true })?
+    let _ = c.on_with(root, "hi", 6, ListenOptions { first: true })?
+    let heard: Vec<u64> = []
+    let n = c.emit("hi", a.scope()) { _, move call => heard.push(call.msg) }
+    assert n == 4 && heard == [6, 1, 2, 5]
+    heard.clear()
+    let _ = c.emit("hi", .Everywhere) { _, move call => heard.push(call.msg) }
+    assert heard == [6, 1, 2, 3, 4, 5]
+    assert c.emit("unknown", .Everywhere) { _, move _call => {} } == 0
+}
+
+test "once listeners hear one event, also when they emit it again" {
+    let c: Cord<Vec<Act>, u64, u64> = Cord.new()
+    let root = c.root()
+    let _ = c.on_with(root, "hi", 1, ListenOptions { once: true })?
+    let count: u64 = 0
+    let _ = c.emit("hi", .Everywhere) { mut c, move _call =>
+        count += 1
+        count += c.emit("hi", .Everywhere) { _, move _call => {} }
+    }
+    assert count == 1
+}
+
+test "a listener removed during an event isn't called" {
+    let c: Cord<Vec<Act>, u64, u64> = Cord.new()
+    let root = c.root()
+    let _ = c.on(root, "hi", 1)?
+    let second = c.on(root, "hi", 2)?
+    let heard: Vec<u64> = []
+    let _ = c.emit("hi", .Everywhere) { mut c, move call =>
+        heard.push(call.msg)
+        let _ = c.off(second)
+        let _ = try c.on(root, "hi", 3)
+    }
+    assert heard == [1]
+    assert !c.off(second)
+}
+
+test "query stops at the first answer, and false is an answer" {
+    let c: Cord<Vec<Act>, u64, u64> = Cord.new()
+    for i in 0..3 { let _ = c.on(c.root(), "may", i)? }
+    let asked: u64 = 0
+    let answer = c.query("may", .Everywhere) { _, move call =>
+        asked += 1
+        if call.msg == 1 { Option.Some(false) } else { Option<bool>.None }
+    }
+    assert answer is .Some(v) && !v
+    assert asked == 2
+}
+
+test "waterfall passes the value on until someone stops it" {
+    let c: Cord<Vec<Act>, u64, u64> = Cord.new()
+    for i in 1..5 { let _ = c.on(c.root(), "price", i)? }
+    let out = c.waterfall("price", .Everywhere, "x") { _, move call, move text =>
+        if call.msg == 3 { Flow<str>.Stop("$text!") } else { Flow<str>.Next("$text${call.msg}") }
+    }
+    assert out == "x12!"
+}
+
+test "emit_all goes on after a failure" {
+    let c: Cord<Vec<Act>, u64, u64> = Cord.new()
+    for i in 0..4 { let _ = c.on(c.root(), "hi", i)? }
+    let bad = c.emit_all("hi", .Everywhere) { _, move call =>
+        if call.msg % 2 == 0 { Result<(), u64>.Err(call.msg) } else { Result<(), u64>.Ok(()) }
+    }
+    assert bad == [0, 2]
+}
+
+test "listeners and timers go away with their plugin" {
+    let c: Cord<Vec<Act>, u64, u64> = Cord.new()
+    let id = c.spawn(c.root(), script("a", [.Listen("hi", 1), .Later(2), .Every(5, 3)]))?
+    let _ = run(mut c)
+    assert c.listeners("hi", .Everywhere).len() == 1
+    assert c.deadline() is .Some(at) && at == 5
+    let _ = c.dispose(id)
+    let _ = run(mut c)
+    assert c.listeners("hi", .Everywhere).is_empty()
+    assert c.deadline() is .None && c.tick(100) is .None
+}
+
+test "a repeating timer keeps its rhythm and doesn't catch up" {
+    let c: Cord<Vec<Act>, u64, u64> = Cord.new()
+    let id = c.every(c.root(), 100, 10, 1)?
+    assert c.tick(109) is .None
+    assert c.tick(110) is .Some(_) && c.tick(110) is .None
+    assert c.tick(147) is .Some(_) && c.tick(147) is .None
+    assert c.deadline() is .Some(at) && at == 150
+    assert c.cancel(id) && !c.cancel(id)
+    assert c.deadline() is .None
+    assert (try c.every(c.root(), 0, 0, 1)) is .Err(.ZeroPeriod)
+}
+
+test "timers fire in order of time" {
+    let c: Cord<Vec<Act>, u64, u64> = Cord.new()
+    for at in [30u64, 10, 20, 10, 50, 40] { let _ = c.after(c.root(), at, at)? }
+    let fired: Vec<u64> = []
+    while c.tick(40) is .Some(call) { fired.push(call.msg) }
+    assert fired == [10, 10, 20, 30, 40]
+}
+
+test "cancelled timers don't pile up" {
+    let c: Cord<Vec<Act>, u64, u64> = Cord.new()
+    for i in 0..5000 {
+        let id = c.after(c.root(), 1000000 + i, 1)?
+        let _ = c.cancel(id)
+    }
+    assert c.timers.len() < 200 && c.entries.len() == 1
+}
+
+test "a cleanup can be taken back once" {
+    let c: Cord<Vec<Act>, u64, u64> = Cord.new()
+    let id = c.cleanup(c.root(), 4)?
+    assert c.take_cleanup(id) is .Some(m) && m == 4
+    assert c.take_cleanup(id) is .None
+}
+
+test "jobs of different plugins can be open together" {
+    let c: Cord<Vec<Act>, u64, u64> = Cord.new()
+    let a = c.spawn(c.root(), script("a", []))?
+    let b = c.spawn(c.root(), script("b", []))?
+    let .Some(first) = c.next() else { fail Error.Gone }
+    let Step { ticket: t1, .. } = move first
+    let .Some(second) = c.next() else {
+        c.done(move t1)
+        fail Error.Gone
+    }
+    if c.next() is .Some(extra) {
+        let Step { ticket, .. } = move extra
+        c.done(move ticket)
+        assert false
+    }
+    assert !c.is_idle()
+    let Step { ticket: t2, .. } = move second
+    c.done(move t2)
+    assert c.state(a) is .Starting && c.state(b) is .Active
+    c.fail(move t1, "no")
+    assert run(mut c) == ""
+    assert c.state(a) is .Failed
+}
+
+test "the log keeps to its limit" {
+    let c: Cord<Vec<Act>, u64, u64> = Cord.new()
+    c.watch(1)
+    let _ = c.spawn(c.root(), script("a", []))?
+    let _ = run(mut c)
+    let (log, missed) = c.changes()
+    assert log.len() == 1 && missed == 1
+}
+
+test "a cord can move between threads" {
+    provide { std.tasks.PoolTasks } {
+        let c: Cord<Vec<Act>, u64, u64> = Cord.new()
+        let shared = std.sync.Shared.new_mutex(move c)
+        for i in 0..50 { let _ = std.sync.Shared.with_mutex(shared, { mut c => c.on(c.root(), "hi", i) ?? ListenerId { slot: 0, serial: 0 } }) }
+        scope {
+            let t = fork { drain(shared.share()) }
+            assert std.tasks.Task.join_ok(move t) == 50
+        }
+        std.sync.Shared.release_mutex(move shared)
+    }
+}
+
+priv fn drain(move s: std.sync.Shared<std.sync.Mutex<Cord<Vec<Act>, u64, u64>>>) -> u64 {
+    let n = std.sync.Shared.with_mutex(s, { mut c => c.emit("hi", .Everywhere) { _, move _call => {} } })
+    std.sync.Shared.release_mutex(move s)
+    n
+}
+
+test "a plugin that loses a service while it starts never shows its own" {
+    let c: Cord<Vec<Act>, u64, u64> = Cord.new()
+    c.watch(100)
+    let offer = c.publish(c.root(), "db", 1)?
+    let id = c.spawn(c.root(), script("web", []).using("db"))?
+    let .Some(step) = c.next() else { fail Error.Gone }
+    let Step { ticket, job } = move step
+    if job is .Start { cx, .. } { let _ = try c.publish(cx, "web", 2) }
+    let _ = c.withdraw(offer)
+    c.done(move ticket)
+    assert c.service(c.root(), "web") is .None
+    assert run(mut c) == "" && c.state(id) is .Pending
+    let (log, _) = c.changes()
+    for x in log { assert !(x is .ServiceUp { name, .. } && name == "web") }
+}

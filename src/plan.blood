@@ -1,0 +1,201 @@
+namespace spinalcord
+
+/// A list of plugins to load, read from JSON. It's checked in full before anything starts.
+///
+/// ```json
+/// {"plugins": [
+///   {"key": "db", "config": {"path": "app.db"}},
+///   {"group": "tenant-a", "isolate": {"cache": "private"}, "plugins": [
+///     {"key": "cache"},
+///     {"key": "chat", "uses": ["db", "cache"], "disabled": true}
+///   ]}
+/// ]}
+/// ```
+///
+/// `isolate` gives a service name its own realm for this row and the rows inside it: `"private"`
+/// for a fresh one, or `"shared:NAME"` for one that every row with the same NAME joins. `disabled`
+/// leaves out the row and everything inside it.
+pub struct Plan { priv rows: Vec<Row> }
+
+priv struct Row {
+    /// Empty for a group.
+    key: str
+    label: str
+    config: std.json.Value
+    uses: Vec<str>
+    isolate: Vec<(str, str)>
+    disabled: bool
+    /// How many of the rows after this one are inside it.
+    inside: u64
+}
+
+/// What's wrong with a plan, and where, such as `plugins[1].plugins[0].key`.
+@derive(Eq, Show)
+pub struct PlanError { pub at: str, pub why: str }
+
+/// What became of one plugin row.
+@derive(Eq, Show)
+pub struct Loaded { pub key: str, pub outcome: Outcome }
+
+@derive(Eq, Show)
+pub enum Outcome {
+    Spawned(FiberId)
+    Disabled
+    /// Your resolver refused it. The other rows still load.
+    Refused(str)
+}
+
+pub fn Plan.parse(text: str) -> Plan fails { PlanError } {
+    let root = try { std.json.Value.parse(text)? } catch { _ => fail PlanError { at: "", why: "not valid JSON" } }
+    only_fields(root, "", ["plugins"])?
+    let rows: Vec<Row> = []
+    read_rows(root, "", 0, mut rows)?
+    Plan { rows }
+}
+
+/// Adds the plan's plugins in order. `resolve` turns a key and its config into a plugin, or says
+/// why it can't. The plan stays usable, and each load gets fresh realms.
+@inline
+pub fn Cord.load<P, V, M>(mut c: Cord<P, V, M>, cx: Context, plan: Plan, resolve: (str, std.json.Value) -> Result<Spec<P>, str>) -> Vec<Loaded> fails { Error } {
+    check_open(c, cx)?
+    let out: Vec<Loaded> = []
+    let shared: Map<str, Realm> = Map.new()
+    // The contexts of the groups around the current row, and where each group ends.
+    let around: Vec<(Context, u64)> = []
+    let off_until: u64 = 0
+    for i in 0..plan.rows.len() {
+        while !around.is_empty() && around[around.len() - 1].1 <= i { around.truncate(around.len() - 1) }
+        let end = i + 1 + plan.rows[i].inside
+        if plan.rows[i].disabled && end > off_until { off_until = end }
+        let key = plan.rows[i].key.clone()
+        if i < off_until {
+            if !key.is_empty() { out.push(Loaded { key, outcome: .Disabled }) }
+            continue
+        }
+        let outer = if around.is_empty() { cx.clone() } else { around[around.len() - 1].0.clone() }
+        let here = place_row(mut c, outer, plan.rows[i], mut shared)?
+        if !key.is_empty() {
+            match move resolve(key, plan.rows[i].config) {
+                .Ok(spec) => {
+                    let full = add_uses(move spec, plan.rows[i])
+                    let id = c.spawn(here, move full)?
+                    out.push(Loaded { key, outcome: .Spawned(id) })
+                },
+                .Err(why) => out.push(Loaded { key, outcome: .Refused(why) }),
+            }
+        }
+        if plan.rows[i].inside > 0 { around.push((move here, end)) }
+    }
+    out
+}
+
+// Internals
+
+priv const MAX_DEPTH: u64 = 32
+
+priv fn add_uses<P>(move spec: Spec<P>, row: Row) -> Spec<P> {
+    let out = move spec
+    for u in row.uses { out = Spec.using(move out, u.clone()) }
+    if !row.label.is_empty() { out.name = row.label.clone() }
+    out
+}
+
+priv fn place_row<P, V, M>(mut c: Cord<P, V, M>, cx: Context, row: Row, mut shared: Map<str, Realm>) -> Context fails { Error } {
+    let here = cx.clone()
+    for rule in row.isolate {
+        if rule.1.is_empty() { here = c.isolate(here, rule.0) } else {
+            if !shared.contains(rule.1) { shared.insert(rule.1.clone(), c.new_realm()) }
+            if shared.get_cloned(rule.1) is .Some(realm) { here = c.place(here, rule.0, realm)? }
+        }
+    }
+    here
+}
+
+priv fn bad(at: str, field: str, why: str) -> PlanError {
+    let where_ = if at.is_empty() { field.clone() } else if field.is_empty() { at.clone() } else { "$at.$field" }
+    PlanError { at: where_, why: why.clone() }
+}
+
+/// Refuses misspelled and repeated fields, which would otherwise be ignored in silence.
+priv fn only_fields(v: std.json.Value, at: str, known: Vec<str>) fails { PlanError } {
+    match v {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                if !known.contains(keys.get(i)) { fail bad(at, keys.get(i), "unknown field") }
+                for j in 0..i { if keys.get(j) == keys.get(i) { fail bad(at, keys.get(i), "given twice") } }
+            }
+        },
+        _ => fail bad(at, "", "must be an object"),
+    }
+}
+
+priv fn read_rows(v: std.json.Value, at: str, depth: u64, mut rows: Vec<Row>) fails { PlanError } {
+    let .Some(list) = v.get_view("plugins") else { fail bad(at, "plugins", "missing") }
+    if !list.is_array() { fail bad(at, "plugins", "must be a list") }
+    if depth == MAX_DEPTH { fail bad(at, "plugins", "nested too deep") }
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(item) {
+            let here = bad(at, "plugins[$i]", "").at
+            read_row(item, here, depth, mut rows)?
+        }
+    }
+}
+
+priv fn read_row(v: std.json.Value, at: str, depth: u64, mut rows: Vec<Row>) fails { PlanError } {
+    only_fields(v, at, ["key", "group", "name", "config", "uses", "isolate", "disabled", "plugins"])?
+    let key = read_text(v, at, "key")?
+    let group = read_text(v, at, "group")?
+    if key.is_empty() == group.is_empty() { fail bad(at, "", "needs either a key or a group") }
+    if key.is_empty() {
+        for f in ["name", "config", "uses"] { if v.get_view(f) is .Some(_) { fail bad(at, f, "only for a plugin") } }
+    }
+    let uses: Vec<str> = []
+    if v.get_view("uses") is .Some(list) {
+        if !list.is_array() { fail bad(at, "uses", "must be a list of names") }
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(item) {
+                let name = item.as_str() ?? ""
+                if name.is_empty() { fail bad(at, "uses[$i]", "must be a name") }
+                uses.push(name)
+            }
+        }
+    }
+    let disabled = false
+    if v.get_view("disabled") is .Some(flag) {
+        if flag.as_bool() is .Some(b) { disabled = b } else { fail bad(at, "disabled", "must be true or false") }
+    }
+    let config = v.get("config") ?? std.json.Value.Null
+    let mine = rows.len()
+    let label = read_text(v, at, "name")?
+    rows.push(Row { key, label, config, uses, isolate: read_isolate(v, at)?, disabled, inside: 0 })
+    if v.get_view("plugins") is .Some(_) { read_rows(v, at, depth + 1, mut rows)? }
+    rows[mine].inside = rows.len() - mine - 1
+}
+
+/// An optional name: empty when it's left out, never empty when it's there.
+priv fn read_text(v: std.json.Value, at: str, field: str) -> str fails { PlanError } {
+    let .Some(x) = v.get_view(field) else { return "" }
+    let text = x.as_str() ?? ""
+    if text.is_empty() { fail bad(at, field, "must be a name") }
+    text
+}
+
+priv fn read_isolate(v: std.json.Value, at: str) -> Vec<(str, str)> fails { PlanError } {
+    let out: Vec<(str, str)> = []
+    let .Some(rules) = v.get_view("isolate") else { return out }
+    match rules {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let name = keys.get(i).clone()
+                let rule = values.get(i).as_str() ?? ""
+                for done in out { if done.0 == name { fail bad(at, "isolate.$name", "given twice") } }
+                if rule == "private" { out.push((name, "")) } else {
+                    if !rule.starts_with("shared:") || rule.len() == 7 { fail bad(at, "isolate.$name", "must be \"private\" or \"shared:NAME\"") }
+                    out.push((name, rule[7..].clone()))
+                }
+            }
+        },
+        _ => fail bad(at, "isolate", "must be an object"),
+    }
+    out
+}

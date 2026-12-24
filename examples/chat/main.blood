@@ -1,0 +1,127 @@
+namespace chat
+
+@derive(Eq)
+pub enum Plugin { Audit, Room { topic: str }, Bot { greeting: str }, Clock { every: u64 } }
+
+pub enum Service { Log(Vec<str>), Topic(str) }
+
+@derive(Copy) pub enum Msg { Reply, Remind, Leave }
+
+const PLAN: str = r#"{"plugins": [
+    {"key": "audit"},
+    {"group": "red", "isolate": {"room": "private"}, "plugins": [
+        {"key": "bot", "name": "red-bot", "uses": ["room", "audit"], "config": {"greeting": "welcome to"}},
+        {"key": "room", "name": "red-room", "config": {"topic": "cats"}}
+    ]},
+    {"group": "blue", "isolate": {"room": "private"}, "plugins": [
+        {"key": "room", "name": "blue-room", "config": {"topic": "ships"}},
+        {"key": "bot", "name": "blue-bot", "uses": ["room", "audit"], "config": {"greeting": "ahoy, this is"}}
+    ]},
+    {"key": "clock", "uses": ["audit"], "config": {"every": 10}}
+]}"#
+
+/// Turns a key and its config into a plugin.
+fn resolve(key: str, config: std.json.Value) -> Result<spinalcord.Spec<Plugin>, str> {
+    match key {
+        "audit" => .Ok(spinalcord.Spec.new("audit", Plugin.Audit)),
+        "room" => .Ok(spinalcord.Spec.new("room", Plugin.Room { topic: text_of(config, "topic") })),
+        "bot" => .Ok(spinalcord.Spec.new("bot", Plugin.Bot { greeting: text_of(config, "greeting") })),
+        "clock" => {
+            let every: u64 = 60
+            if config.get_view("every") is .Some(n) { every = n.as_u64() ?? 60 }
+            .Ok(spinalcord.Spec.new("clock", Plugin.Clock { every }))
+        },
+        _ => .Err("unknown plugin"),
+    }
+}
+
+fn text_of(config: std.json.Value, field: str) -> str {
+    let .Some(v) = config.get_view(field) else { return "" }
+    v.as_str() ?? ""
+}
+
+fn audit(mut cord: spinalcord.Cord<Plugin, Service, Msg>, cx: spinalcord.Context, line: str) {
+    let _ = cord.edit_service(cx, "audit", { mut s => if s is .Log(_) { add_line(mut s, line) } })
+}
+
+fn add_line(mut s: Service, line: str) {
+    match move std.mem.replace(mut s, .Topic("")) {
+        .Log(lines) => {
+            let all = move lines
+            all.push(line.clone())
+            s = .Log(move all)
+        },
+        .Topic(t) => { s = .Topic(move t) },
+    }
+}
+
+fn topic(cord: spinalcord.Cord<Plugin, Service, Msg>, cx: spinalcord.Context) -> str {
+    if cord.service(cx, "room") is .Some(s) { if s is .Topic(t) { return t.clone() } }
+    "nowhere"
+}
+
+fn work(mut cord: spinalcord.Cord<Plugin, Service, Msg>, move job: spinalcord.Job<Plugin, Msg>) fails { spinalcord.Error } {
+    match job {
+        .Start { cx, plugin } => match plugin {
+            .Audit => { let _ = cord.publish(cx, "audit", .Log([]))? },
+            .Room { topic } => { let _ = cord.publish(cx, "room", .Topic(topic.clone()))? },
+            .Bot { greeting } => {
+                let _ = cord.on(cx, "join", .Reply)?
+                let _ = cord.cleanup(cx, .Leave)?
+                let place = topic(cord, cx)
+                audit(mut cord, cx, "$greeting $place")
+            },
+            .Clock { every } => { let _ = cord.every(cx, 0, every, .Remind)? },
+        },
+        // The bot's room is still there while the bot cleans up, even when the room is leaving.
+        .Undo { cx, .. } => {
+            let place = topic(cord, cx)
+            audit(mut cord, cx, "a bot leaves $place")
+        },
+    }
+}
+
+fn run(mut cord: spinalcord.Cord<Plugin, Service, Msg>) {
+    cord.settle { mut cord, move job => try work(mut cord, move job) }
+}
+
+/// Plays the whole story and answers the audit log.
+fn story() -> Vec<str> fails { spinalcord.PlanError, spinalcord.Error } {
+    let cord: spinalcord.Cord<Plugin, Service, Msg> = spinalcord.Cord.new()
+    let root = cord.root()
+    let plan = spinalcord.Plan.parse(PLAN)?
+    let loaded = cord.load(root, plan) { key, config => resolve(key, config) }?
+    run(mut cord)
+
+    // New config for one tenant's room: only that tenant's bot restarts.
+    for row in cord.fibers() { if row.name == "red-room" { cord.update(row.id, .Room { topic: "dogs" })? } }
+    run(mut cord)
+
+    // Time is a number you pass in, so this needs no waiting.
+    for now in [5u64, 12, 47] {
+        while cord.tick(now) is .Some(_) { audit(mut cord, root, "reminder at $now") }
+    }
+    let heard = cord.emit("join", .Everywhere) { _, move _call => {} }
+    audit(mut cord, root, "$heard bots answered, ${loaded.len()} plugins loaded")
+    if cord.service(root, "audit") is .Some(s) { if s is .Log(lines) { return lines.clone() } }
+    []
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        for line in story()? { std.sys.Stdio.write_out("$line\n")? }
+        0
+    } catch { _ => 1 }
+}
+
+test "the story goes as told" {
+    assert story()? == [
+        "ahoy, this is ships",
+        "welcome to cats",
+        "a bot leaves cats",
+        "welcome to dogs",
+        "reminder at 12",
+        "reminder at 47",
+        "2 bots answered, 6 plugins loaded"
+    ]
+}

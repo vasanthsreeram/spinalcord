@@ -1,0 +1,172 @@
+namespace spinalcord
+
+// Random programs against rules that must hold after every single step, with up to four jobs open
+// at the same time.
+
+priv struct Part { offers: Vec<str>, cleans: u64, child: bool, breaks: bool }
+
+@derive(Copy)
+priv struct Run { fiber: FiberId, last: u64 }
+
+priv const NAMES: [str; 4] = ["a", "b", "c", "d"]
+
+/// The rules. `idle` adds the ones that only hold when nothing is left to do.
+priv fn check_rules(c: Cord<Part, u64, u64>, idle: bool) {
+    let held: Vec<u64> = [0u64 for _ in 0..c.fibers.len()]
+    let users: Vec<u64> = [0u64 for _ in 0..c.entries.len()]
+    let listed: u64 = 0
+    for i in 0..c.fibers.len() {
+        if c.fibers[i].serial == 0 { continue }
+        let at = c.fibers[i].tail
+        let after = NONE
+        while at != NONE {
+            let k = at.to_u64()
+            assert c.entries[k].owner.to_u64() == i && c.entries[k].next == after && c.entries[k].kind != .Free
+            listed += 1
+            after = at
+            at = c.entries[k].prev
+        }
+        for e in c.fibers[i].edges {
+            assert c.places[e.place.to_u64()].users.contains(i.to_u32())
+            if c.fibers[i].holding {
+                // What a run started with is still there, whatever happened since.
+                assert c.entries[e.entry.to_u64()].serial == e.bound && c.entries[e.entry.to_u64()].kind == .Service
+                users[e.entry.to_u64()] += 1
+                held[c.entries[e.entry.to_u64()].owner.to_u64()] += 1
+            }
+        }
+        match c.fibers[i].state {
+            .Pending | .Failed => assert c.fibers[i].tail == NONE && !c.fibers[i].holding && !c.fibers[i].open,
+            .Starting | .Active => assert c.fibers[i].open && (i == 0 || c.fibers[i].holding),
+            .Stopping => assert !c.fibers[i].open && c.fibers[i].holding,
+            .Gone => assert false,
+        }
+        if idle && i > 0 {
+            assert !c.fibers[i].leaving && !c.fibers[i].queued && !c.fibers[i].busy
+            // A restart of a waiting plugin stays noted until it starts.
+            assert !c.fibers[i].stale || c.fibers[i].state is .Pending
+            match c.fibers[i].state {
+                .Pending => assert !is_ready(c, i.to_u32()),
+                .Active | .Failed => assert !has_drifted(c, i.to_u32()),
+                _ => assert false,
+            }
+        }
+    }
+    assert listed == c.entries.len() - c.free_entries.len()
+    for i in 0..c.fibers.len() { assert c.fibers[i].serial == 0 || c.fibers[i].held == held[i] }
+    for i in 0..c.entries.len() { assert c.entries[i].kind == .Free || c.entries[i].users == users[i] }
+    assert c.place_ids.len() == c.places.len() - c.free_places.len()
+}
+
+priv fn pick_part(mut r: std.rand.Rng) -> Part {
+    let offers: Vec<str> = []
+    for n in NAMES { if r.next() % 4 == 0 { offers.push(n.clone()) } }
+    Part { offers, cleans: r.next() % 4, child: r.next() % 5 == 0, breaks: r.next() % 9 == 0 }
+}
+
+priv fn pick_spec(mut r: std.rand.Rng) -> Spec<Part> {
+    let s = Spec.new("p", pick_part(mut r))
+    for n in NAMES { if r.next() % 5 == 0 { s = Spec.using(move s, n.clone()) } }
+    s
+}
+
+priv fn pick_id(c: Cord<Part, u64, u64>, mut r: std.rand.Rng) -> FiberId {
+    let i = r.next() % c.fibers.len()
+    FiberId { slot: i.to_u32(), serial: c.fibers[i].serial }
+}
+
+/// Runs one job. `counter` gives each cleanup a number, so order and "exactly once" can be checked.
+priv fn work(mut c: Cord<Part, u64, u64>, move job: Job<Part, u64>, mut r: std.rand.Rng, mut counter: u64, mut undone: Map<u64, bool>, mut last: Map<u64, u64>) -> bool {
+    match job {
+        .Start { cx, plugin } => {
+            assert accepts(c, cx) && !has_drifted(c, cx.fiber.slot)
+            for k in 0..plugin.cleans {
+                counter += 1
+                let _ = try c.cleanup(cx, counter)
+                undone.insert(counter, false)
+                if k == 0 { for n in plugin.offers { let _ = try c.publish(cx, n, counter) } }
+                if k == 1 && plugin.child { let _ = try c.spawn_child(cx, pick_spec(mut r)) }
+            }
+            !plugin.breaks
+        },
+        .Undo { cx, msg } => {
+            // Nobody still runs on a service of this fiber, and nothing it owns came after this.
+            assert c.fibers[cx.fiber.slot.to_u64()].held == 0
+            assert undone.get_cloned(msg) is .Some(before) && !before
+            undone.insert(msg, true)
+            if last.get_cloned(cx.run) is .Some(l) { assert msg < l }
+            last.insert(cx.run, msg)
+            r.next() % 7 != 0
+        },
+    }
+}
+
+priv fn stress(seed: u64, steps: u64) {
+    let r = std.rand.seeded(seed)
+    let c: Cord<Part, u64, u64> = Cord.new()
+    let tickets: Vec<Ticket> = Vec.new_linear<Ticket>()
+    let good: Vec<bool> = []
+    let counter: u64 = 0
+    let undone: Map<u64, bool> = Map.new()
+    let last: Map<u64, u64> = Map.new()
+    let offers: Vec<ServiceId> = []
+    for _ in 0..steps {
+        match r.next() % 14 {
+            0 | 1 => { let _ = try c.spawn(c.root(), pick_spec(mut r)) },
+            2 => {
+                let cx = c.isolate(c.root(), NAMES[r.next() % 4])
+                let _ = try c.spawn(cx, pick_spec(mut r))
+            },
+            3 => { let _ = c.dispose(pick_id(c, mut r)) },
+            4 => { let _ = try c.restart(pick_id(c, mut r)) },
+            5 => { let _ = try c.update(pick_id(c, mut r), pick_part(mut r)) },
+            6 => { let _ = try c.replace(pick_id(c, mut r), pick_spec(mut r)) },
+            7 => { if (try c.publish(c.root(), NAMES[r.next() % 4], 0)) is .Ok(id) { offers.push(id) } },
+            8 => { if (try offers.pop()).ok() is .Some(id) { let _ = c.withdraw(id) } },
+            9 | 10 => finish_one(mut c, mut tickets, mut good),
+            _ => {
+                if tickets.len() < 4 {
+                    if c.next() is .Some(step) {
+                        let Step { ticket, job } = move step
+                        good.push(work(mut c, move job, mut r, mut counter, mut undone, mut last))
+                        tickets.push_linear(move ticket)
+                    }
+                }
+            },
+        }
+        check_rules(c, false)
+    }
+    drain_all(mut c, mut tickets, mut good, mut r, mut counter, mut undone, mut last)
+    check_rules(c, true)
+    c.shutdown()
+    for id in offers { let _ = c.withdraw(id) }
+    drain_all(mut c, mut tickets, mut good, mut r, mut counter, mut undone, mut last)
+    Vec.drain_with(move tickets) { move t => c.done(move t) }
+    // Nothing is left, and every cleanup ran.
+    assert c.fibers().is_empty() && c.entries.len() == c.free_entries.len() && c.place_ids.len() == 0
+    undone.for_each { _, done => assert done }
+}
+
+priv fn finish_one(mut c: Cord<Part, u64, u64>, mut tickets: Vec<Ticket>, mut good: Vec<bool>) {
+    if (try tickets.pop_linear()).ok() is .Some(t) {
+        if good.pop() ?? true { c.done(move t) } else { c.fail(move t, "no") }
+    }
+}
+
+priv fn drain_all(mut c: Cord<Part, u64, u64>, mut tickets: Vec<Ticket>, mut good: Vec<bool>, mut r: std.rand.Rng, mut counter: u64, mut undone: Map<u64, bool>, mut last: Map<u64, u64>) {
+    let rounds: u64 = 0
+    while !c.is_idle() {
+        rounds += 1
+        assert rounds < 100000
+        if c.next() is .Some(step) {
+            let Step { ticket, job } = move step
+            good.push(work(mut c, move job, mut r, mut counter, mut undone, mut last))
+            tickets.push_linear(move ticket)
+        } else { finish_one(mut c, mut tickets, mut good) }
+        check_rules(c, false)
+    }
+}
+
+test "the rules hold for random programs" (seed: u64) {
+    for k in 0..60 { stress(seed * 1000 + k, 300) }
+}

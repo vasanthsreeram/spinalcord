@@ -1,0 +1,118 @@
+namespace spinalcord
+
+/// Offers a service under a name in the realm this context maps it to. Others see it as soon as
+/// the plugin has started. It goes away with the plugin's run.
+pub fn Cord.publish<P, V, M>(mut c: Cord<P, V, M>, cx: Context, name: str, move value: V) -> ServiceId fails { Error } {
+    check_open(c, cx)?
+    let id = intern(mut c, name)
+    let place = open_place(mut c, id, realm_of(cx.realms, id))
+    if c.places[place.to_u64()].entry != NONE { fail .Taken { name: name.clone() } }
+    let at = attach(mut c, cx, .Service)
+    let i = at.to_u64()
+    c.entries[i].name = id
+    c.entries[i].place = place
+    c.entries[i].value = .Some(move value)
+    c.places[place.to_u64()].entry = at
+    if c.fibers[cx.fiber.slot.to_u64()].state is .Active { reveal(mut c, at) }
+    ServiceId { slot: at, serial: c.entries[i].serial }
+}
+
+/// The service this context sees under a name. A plugin that is being cleaned up still sees the
+/// services it started with.
+pub fn Cord.service<P, V, M>(c: Cord<P, V, M>, cx: Context, name: str) -> Option<view V> {
+    let at = find_service(c, cx, name)
+    if at == NONE { return .None }
+    match c.entries[at.to_u64()].value { .Some(v) => .Some(v), .None => .None }
+}
+
+/// Lends the service to `edit` for changes in place. Plugins that use it aren't restarted.
+@inline
+pub fn Cord.edit_service<P, V: std.Storable, M, R>(mut c: Cord<P, V, M>, cx: Context, name: str, edit: (mut V) -> R) -> Option<R> {
+    let at = find_service(c, cx, name)
+    if at == NONE { return .None }
+    let .Some(value) = std.mem.replace(mut c.entries[at.to_u64()].value, .None) else { return .None }
+    let out = edit(mut value)
+    c.entries[at.to_u64()].value = .Some(move value)
+    .Some(move out)
+}
+
+/// Withdraws a service early. Plugins that use it are cleaned up first and wait for the next one;
+/// until then they still see it. Answers `false` when it was already gone.
+pub fn Cord.withdraw<P, V, M>(mut c: Cord<P, V, M>, id: ServiceId) -> bool {
+    if !holds(c, id.slot, id.serial, .Service) { return false }
+    if c.places[c.entries[id.slot.to_u64()].place.to_u64()].entry != id.slot { return false }
+    hide(mut c, id.slot)
+    if c.entries[id.slot.to_u64()].users == 0 { detach(mut c, id.slot) }
+    true
+}
+
+// Placement
+
+/// A new realm that nothing else leads to.
+pub fn Cord.new_realm<P, V, M>(mut c: Cord<P, V, M>) -> Realm { Realm { id: next_serial(mut c) } }
+
+/// The same context, with one service name leading to this realm.
+pub fn Cord.place<P, V, M>(mut c: Cord<P, V, M>, cx: Context, name: str, realm: Realm) -> Context fails { Error } {
+    if realm.id >> 48 != c.tag { fail .ForeignRealm }
+    let id = intern(mut c, name)
+    let out = cx.clone()
+    for i in 0..out.realms.len() {
+        if out.realms[i].0 == id {
+            out.realms[i] = (id, realm.id)
+            return out
+        }
+    }
+    out.realms.push((id, realm.id))
+    out
+}
+
+/// The same context, with one service name leading to a fresh realm of its own.
+pub fn Cord.isolate<P, V, M>(mut c: Cord<P, V, M>, cx: Context, name: str) -> Context {
+    let realm = c.new_realm()
+    c.place(cx, name, realm) ?? cx.clone()
+}
+
+// Internals
+
+priv fn find_service<P, V, M>(c: Cord<P, V, M>, cx: Context, name: str) -> u32 {
+    if !is_live(c, cx.fiber) { return NONE }
+    let .Some(id) = c.ids.get_cloned(name) else { return NONE }
+    let place = find_place(c, id, realm_of(cx.realms, id))
+    if place == NONE { return NONE }
+    let i = cx.fiber.slot.to_u64()
+    if c.fibers[i].holding && c.fibers[i].run == cx.run {
+        for e in c.fibers[i].edges { if e.place == place { return e.entry } }
+    }
+    if current(c, place) == 0 { NONE } else { c.places[place.to_u64()].entry }
+}
+
+/// Makes a service visible and wakes everyone who uses its slot.
+priv fn reveal<P, V, M>(mut c: Cord<P, V, M>, at: u32) {
+    if c.entries[at.to_u64()].live { return }
+    c.entries[at.to_u64()].live = true
+    tell_users(mut c, at)
+}
+
+/// Frees a service's slot. The value stays until its last user is cleaned up.
+priv fn hide<P, V, M>(mut c: Cord<P, V, M>, at: u32) {
+    let i = at.to_u64()
+    let place = c.entries[i].place
+    if c.places[place.to_u64()].entry != at { return }
+    let was_live = c.entries[i].live
+    c.entries[i].live = false
+    c.places[place.to_u64()].entry = NONE
+    if was_live { tell_users(mut c, at) }
+    prune_place(mut c, place)
+}
+
+priv fn tell_users<P, V, M>(mut c: Cord<P, V, M>, at: u32) {
+    let e = at.to_u64()
+    let p = c.entries[e].place.to_u64()
+    for k in 0..c.places[p].users.len() { wake(mut c, c.places[p].users[k]) }
+    if c.log_limit > 0 {
+        let owner = c.entries[e].owner
+        let by = FiberId { slot: owner, serial: c.fibers[owner.to_u64()].serial }
+        let name = c.names[c.entries[e].name.to_u64()].clone()
+        if c.entries[e].live { note(mut c, .ServiceUp { name, by }) } else { note(mut c, .ServiceDown { name, by }) }
+    }
+}
