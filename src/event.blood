@@ -15,8 +15,8 @@ pub fn Cord.on_with<P, V, M>(mut c: Cord<P, V, M>, cx: Context, event: str, move
     c.entries[i].name = id
     c.entries[i].msg = .Some(move msg)
     c.entries[i].options = options
-    c.entries[i].depth = cx.path.len() - 1
-    c.entries[i].scope = cx.path[cx.path.len() - 1]
+    c.entries[i].depth = cx.path.count - 1
+    c.entries[i].scope = path_at(cx.path, cx.path.count - 1)
     if options.first { let _ = try c.events[id.to_u64()].insert(0, at) } else { c.events[id.to_u64()].push(at) }
     ListenerId { slot: at, serial: c.entries[i].serial }
 }
@@ -33,7 +33,7 @@ pub fn Cord.off<P, V, M>(mut c: Cord<P, V, M>, id: ListenerId) -> bool {
 /// not the ones beside or below it.
 pub fn Cord.child_scope<P, V, M>(mut c: Cord<P, V, M>, cx: Context) -> Context {
     let out = cx.clone()
-    out.path.push(next_serial(mut c))
+    path_push(mut out.path, next_serial(mut c))
     out
 }
 
@@ -140,7 +140,7 @@ priv fn hears<P, V, M>(c: Cord<P, V, M>, at: u32, to: Routing) -> bool {
         .Everywhere => true,
         .Scope { path } => {
             let e = c.entries[at.to_u64()]
-            e.options.global || (e.depth < path.len() && path[e.depth] == e.scope)
+            e.options.global || (e.depth < path.count && path_at(path, e.depth) == e.scope)
         },
     }
 }

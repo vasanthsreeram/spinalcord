@@ -1,0 +1,73 @@
+namespace body
+
+@derive(Copy) pub enum Organ { Brain, Eye, Heart }
+
+/// Runs until nothing can move, and answers what happened, in order.
+fn settle(mut cord: spinalcord.Cord<Organ, Organ, Organ>) -> Vec<str> {
+    let seen: Vec<str> = []
+    cord.settle { mut cord, move job =>
+        match job {
+            .Start { cx, plugin } => {
+                seen.push("${name(plugin)} wakes")
+                let _ = try cord.cleanup(cx, plugin)
+                let _ = try cord.publish(cx, name(plugin), plugin)
+                Result<(), spinalcord.Error>.Ok(())
+            },
+            .Undo { msg, .. } => {
+                seen.push("${name(msg)} stops")
+                Result<(), spinalcord.Error>.Ok(())
+            },
+        }
+    }
+    seen
+}
+
+fn name(organ: Organ) -> str { match organ { .Brain => "brain", .Eye => "eye", .Heart => "heart" } }
+
+/// The story of the film, one line per event.
+fn story() -> Vec<str> fails { spinalcord.Error } {
+    let cord: spinalcord.Cord<Organ, Organ, Organ> = spinalcord.Cord.new()
+    let root = cord.root()
+    let log: Vec<str> = []
+
+    cord.spawn(root, spinalcord.Spec.new("brain", Organ.Brain).using("heart").using("eye"))?
+    cord.spawn(root, spinalcord.Spec.new("eye", Organ.Eye).using("heart"))?
+    log.append_move(settle(mut cord))
+    log.push("nothing happens")
+
+    let heart = cord.spawn(root, spinalcord.Spec.new("heart", Organ.Heart))?
+    log.append_move(settle(mut cord))
+
+    log.push("the heart is torn out")
+    let _ = cord.dispose(heart)
+    log.append_move(settle(mut cord))
+
+    log.push("a new heart")
+    cord.spawn(root, spinalcord.Spec.new("heart", Organ.Heart))?
+    log.append_move(settle(mut cord))
+    log
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        for line in story()? { std.sys.Stdio.write_out("$line\n")? }
+        0
+    } catch { _ => 1 }
+}
+
+test "the film tells the truth" {
+    assert story()? == [
+        "nothing happens",
+        "heart wakes",
+        "eye wakes",
+        "brain wakes",
+        "the heart is torn out",
+        "brain stops",
+        "eye stops",
+        "heart stops",
+        "a new heart",
+        "heart wakes",
+        "eye wakes",
+        "brain wakes",
+    ]
+}

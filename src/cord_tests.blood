@@ -441,3 +441,23 @@ test "a plugin that loses a service while it starts never shows its own" {
     let (log, _) = c.changes()
     for x in log { assert !(x is .ServiceUp { name, .. } && name == "web") }
 }
+
+test "scopes work at any depth" {
+    let c: Cord<Vec<Act>, u64, u64> = Cord.new()
+    let chain: Vec<Context> = [c.root()]
+    for i in 0..9 {
+        let next = c.child_scope(chain[i])
+        chain.push(next)
+    }
+    for i in 0..10 { let _ = c.on(chain[i], "hi", i)? }
+    for i in 0..10 { assert c.listeners("hi", chain[i].scope()).len() == i + 1 }
+    let beside = c.child_scope(chain[6])
+    assert c.listeners("hi", beside.scope()).len() == 7
+    // A replacement of a deep plugin stays in the same place.
+    let id = c.spawn(chain[7], script("a", []))?
+    let _ = run(mut c)
+    let new = c.replace(id, script("b", []))?
+    let _ = run(mut c)
+    let .Some(cx) = c.context(new) else { fail Error.Gone }
+    assert c.listeners("hi", cx.scope()).len() == 8
+}

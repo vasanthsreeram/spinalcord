@@ -87,7 +87,7 @@ priv fn advance<P: std.Clone + std.Storable, V, M: std.Storable>(mut c: Cord<P, 
                     return .None
                 }
                 if is_live(c, c.fibers[i].after) || !is_ready(c, slot) { return .None }
-                return .Some(begin(mut c, slot))
+                return begin(mut c, slot)
             },
             .Failed => {
                 if !c.fibers[i].leaving && !c.fibers[i].stale && !has_drifted(c, slot) { return .None }
@@ -146,8 +146,10 @@ priv fn must_stop<P, V, M>(c: Cord<P, V, M>, slot: u32) -> bool {
 }
 
 /// Opens a new run and holds the services it uses until the run is cleaned up.
-priv fn begin<P: std.Clone + std.Storable, V, M: std.Storable>(mut c: Cord<P, V, M>, slot: u32) -> Step<P, M> {
+priv fn begin<P: std.Clone + std.Storable, V, M: std.Storable>(mut c: Cord<P, V, M>, slot: u32) -> Option<Step<P, M>> {
     let i = slot.to_u64()
+    if c.fibers[i].update is .Some(_) { c.fibers[i].plugin = std.mem.replace(mut c.fibers[i].update, .None) }
+    let .Some(plugin) = c.fibers[i].plugin.clone() else { return .None }
     for k in 0..c.fibers[i].edges.len() {
         let edge = c.fibers[i].edges[k]
         let entry = c.places[edge.place.to_u64()].entry
@@ -158,7 +160,6 @@ priv fn begin<P: std.Clone + std.Storable, V, M: std.Storable>(mut c: Cord<P, V,
         c.fibers[c.entries[e].owner.to_u64()].held += 1
     }
     let run = next_serial(mut c)
-    if !c.fibers[i].update.is_empty() { c.fibers[i].plugin = std.mem.take(mut c.fibers[i].update) }
     c.fibers[i].run = run
     c.fibers[i].open = true
     c.fibers[i].holding = true
@@ -167,7 +168,7 @@ priv fn begin<P: std.Clone + std.Storable, V, M: std.Storable>(mut c: Cord<P, V,
     c.fibers[i].failure = ""
     move_to(mut c, slot, .Starting)
     let cx = context_of(c, slot)
-    job(mut c, slot, .Start { cx, plugin: c.fibers[i].plugin[0].clone() })
+    .Some(job(mut c, slot, .Start { cx, plugin }))
 }
 
 /// The start went well: show its services, unless it has to stop again anyway.
@@ -247,8 +248,8 @@ priv fn remove<P, V, M>(mut c: Cord<P, V, M>, slot: u32) {
     let owned_by = c.fibers[i].owned_by
     let successor = c.fibers[i].successor
     c.fibers[i].serial = 0
-    c.fibers[i].plugin = []
-    c.fibers[i].update = []
+    c.fibers[i].plugin = .None
+    c.fibers[i].update = .None
     c.free_fibers.push(slot)
     if is_live(c, successor) { wake_first(mut c, successor.slot) }
     if owned_by != NONE {

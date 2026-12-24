@@ -2,7 +2,7 @@
 /// in which order; your code does the work. Pure Blood, no dependencies and no capabilities.
 Package {
     name: "spinalcord"
-    version: "0.1.0"
+    version: "0.1.1"
     src: "src"
     caps: []
     test_caps: [.Clock, .Scheduler]

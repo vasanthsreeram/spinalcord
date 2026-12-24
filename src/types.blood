@@ -82,7 +82,7 @@ pub fn Spec.using<P>(move s: Spec<P>, move service: str) -> Spec<P> {
 pub struct Context {
     priv fiber: FiberId
     priv run: u64
-    priv path: Vec<u64>
+    priv path: Path
     priv realms: Vec<(u32, u64)>
 }
 
@@ -95,7 +95,7 @@ pub fn Context.scope(cx: Context) -> Routing { .Scope { path: cx.path.clone() } 
 /// Which listeners may hear an event.
 pub enum Routing {
     Everywhere
-    Scope { priv path: Vec<u64> }
+    Scope { priv path: Path }
 }
 
 /// Options for `Cord.on_with`.
@@ -154,3 +154,24 @@ pub enum Flow<T> {
     /// Ends the waterfall with this value.
     Stop(T)
 }
+
+/// The scopes from the root down to one fiber or context. The first four sit inside the value, so
+/// copying the path of a normal program doesn't allocate.
+priv struct Path { near: [u64; 4], count: u64, far: Vec<u64> }
+
+priv fn path_of(scope: u64) -> Path { Path { near: [scope, 0, 0, 0], count: 1, far: [] } }
+
+priv fn path_push(mut p: Path, scope: u64) {
+    if p.count < 4 { p.near[p.count] = scope } else { p.far.push(scope) }
+    p.count += 1
+}
+
+/// The path of the scope just above.
+priv fn path_above(p: Path) -> Path {
+    let out = p.clone()
+    out.count -= 1
+    if out.count >= 4 { out.far.truncate(out.count - 4) }
+    out
+}
+
+priv fn path_at(p: Path, i: u64) -> u64 { if i < 4 { p.near[i] } else { p.far[i - 4] } }

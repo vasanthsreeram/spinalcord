@@ -25,7 +25,7 @@ The ticket is `linear`: **a program that forgets to finish a job doesn't compile
 ## Install
 
 ```sh
-blood pkg add github:vasanthsreeram/spinalcord@v0.1.0
+blood pkg add github:vasanthsreeram/spinalcord@v0.1.1
 ```
 
 ## Quick start
@@ -71,6 +71,8 @@ database: closed
 
 [`examples/chat`](examples/chat/main.blood) loads two tenants from JSON, changes one while it runs, and uses timers.
 
+[`examples/body`](examples/body/main.blood) is the story of the launch film: a brain and an eye wait for a heart, the heart is torn out, and everything stops and starts again in the right order.
+
 ## What you get
 
 | | |
@@ -99,18 +101,18 @@ What Spinalcord does better:
 
 It's also faster. Same cases and same timed part as cordis-core's own benchmark, on one Apple Silicon Mac:
 
-| Case | Spinalcord 0.1.0 | cordis-core 0.6 |
+| Case | Spinalcord 0.1.1 | cordis-core 0.6 |
 |---|---:|---:|
-| Start a plugin | 65 ns | 487 ns |
-| Restart a plugin | 27 ns | 7,822 ns |
-| Update a plugin | 33 ns | 8,147 ns |
-| Replace a plugin | 57 ns | 8,738 ns |
-| Event to 1 listener | 8 ns | 142 ns |
-| Event to 32 listeners | 79 ns | 2,373 ns |
-| New service, 1 user starts | 56 ns | 7,948 ns |
-| New service, 32 users start | 841 ns | 50,492 ns |
+| Start a plugin | 77 ns | 487 ns |
+| Restart a plugin | 30 ns | 7,822 ns |
+| Update a plugin | 29 ns | 8,147 ns |
+| Replace a plugin | 52 ns | 8,738 ns |
+| Event to 1 listener | 7 ns | 142 ns |
+| Event to 32 listeners | 83 ns | 2,373 ns |
+| New service, 1 user starts | 54 ns | 7,948 ns |
+| New service, 32 users start | 875 ns | 50,492 ns |
 
-Read these fairly: Cordis runs async plugins across threads and that costs time, above all in the restart and update rows. A cord leaves threads to you. The plugins here do nothing, so this is only the runtime's own cost. Spinalcord's column is the slowest of three runs; run it yourself with `blood build bench.main -o bench-sc && ./bench-sc`.
+Read these fairly: Cordis runs async plugins across threads and that costs time, above all in the restart and update rows. A cord leaves threads to you. The plugins here do nothing, so this is only the runtime's own cost. Spinalcord's column is the slowest of eight runs; run it yourself with `blood build bench.main -o bench-sc && ./bench-sc`.
 
 What Cordis has and Spinalcord doesn't:
 

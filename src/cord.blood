@@ -7,10 +7,10 @@ priv struct Edge { name: u32, place: u32, entry: u32, bound: u64 }
 priv struct Fiber<P> {
     serial: u64
     name: str
-    /// One value; only the root has none.
-    plugin: Vec<P>
+    /// Only the root has none.
+    plugin: Option<P>
     /// An update waits here, so cleanups of the old run still see the old plugin.
-    update: Vec<P>
+    update: Option<P>
     edges: Vec<Edge>
     state: State
     /// The run in progress. Contexts of earlier runs are closed.
@@ -25,7 +25,7 @@ priv struct Fiber<P> {
     stale: bool
     broken: bool
     failure: str
-    path: Vec<u64>
+    path: Path
     realms: Vec<(u32, u64)>
     /// The newest obligation of the current run.
     tail: u32
@@ -107,9 +107,9 @@ pub fn Cord.tagged<P, V, M>(tag: u16) -> Cord<P, V, M> {
     let base = (tag.to_u64() << 48) + 1
     let nobody = FiberId { slot: 0, serial: 0 }
     let root: Fiber<P> = Fiber {
-        serial: base, name: "root", plugin: [], update: [], edges: [], state: .Active
+        serial: base, name: "root", plugin: .None, update: .None, edges: [], state: .Active
         run: base, open: true, holding: false, busy: false, queued: false, leaving: false
-        stale: false, broken: false, failure: "", path: [base], realms: [], tail: NONE, held: 0
+        stale: false, broken: false, failure: "", path: path_of(base), realms: [], tail: NONE, held: 0
         owned_by: NONE, after: nobody, successor: nobody
     }
     let fibers: Vec<Fiber<P>> = []
@@ -125,7 +125,7 @@ pub fn Cord.tagged<P, V, M>(tag: u16) -> Cord<P, V, M> {
 /// The context of the program itself. It never closes.
 pub fn Cord.root<P, V, M>(c: Cord<P, V, M>) -> Context {
     let base = c.fibers[0].serial
-    Context { fiber: FiberId { slot: 0, serial: base }, run: base, path: [base], realms: [] }
+    Context { fiber: FiberId { slot: 0, serial: base }, run: base, path: path_of(base), realms: [] }
 }
 
 /// The context of a fiber's current run, or `.None` when it isn't running.
@@ -191,7 +191,7 @@ pub fn Cord.restart<P, V, M>(mut c: Cord<P, V, M>, id: FiberId) fails { Error } 
 /// old run still see the old value.
 pub fn Cord.update<P, V, M>(mut c: Cord<P, V, M>, id: FiberId, move plugin: P) fails { Error } {
     check_staying(c, id)?
-    c.fibers[id.slot.to_u64()].update = one(move plugin)
+    c.fibers[id.slot.to_u64()].update = .Some(move plugin)
     c.fibers[id.slot.to_u64()].stale = true
     wake(mut c, id.slot)
 }
@@ -201,8 +201,7 @@ pub fn Cord.update<P, V, M>(mut c: Cord<P, V, M>, id: FiberId, move plugin: P) f
 pub fn Cord.replace<P, V, M>(mut c: Cord<P, V, M>, id: FiberId, move spec: Spec<P>) -> FiberId fails { Error } {
     check_staying(c, id)?
     let i = id.slot.to_u64()
-    let path = c.fibers[i].path.clone()
-    path.truncate(path.len() - 1)
+    let path = path_above(c.fibers[i].path)
     let realms = c.fibers[i].realms.clone()
     let new = admit(mut c, move path, move realms, move spec)
     let owned_by = c.fibers[i].owned_by
@@ -225,7 +224,7 @@ pub fn Cord.state<P, V, M>(c: Cord<P, V, M>, id: FiberId) -> State {
 /// The plugin value of the fiber's current run.
 pub fn Cord.plugin<P, V, M>(c: Cord<P, V, M>, id: FiberId) -> Option<view P> {
     if !is_live(c, id) { return .None }
-    c.fibers[id.slot.to_u64()].plugin.get_view(0)
+    match c.fibers[id.slot.to_u64()].plugin { .Some(p) => .Some(p), .None => .None }
 }
 
 /// The name, state, missing services and last failure of a fiber.
@@ -269,12 +268,6 @@ pub fn Cord.changes<P, V, M>(mut c: Cord<P, V, M>) -> (Vec<Change>, u64) {
 }
 
 // Internals
-
-priv fn one<T>(move x: T) -> Vec<T> {
-    let out: Vec<T> = []
-    out.push(move x)
-    out
-}
 
 priv fn next_serial<P, V, M>(mut c: Cord<P, V, M>) -> u64 {
     c.clock += 1
@@ -322,7 +315,7 @@ priv fn current<P, V, M>(c: Cord<P, V, M>, place: u32) -> u64 {
     if c.entries[at.to_u64()].live { c.entries[at.to_u64()].serial } else { 0 }
 }
 
-priv fn admit<P, V, M>(mut c: Cord<P, V, M>, move path: Vec<u64>, move realms: Vec<(u32, u64)>, move spec: Spec<P>) -> FiberId {
+priv fn admit<P, V, M>(mut c: Cord<P, V, M>, move path: Path, move realms: Vec<(u32, u64)>, move spec: Spec<P>) -> FiberId {
     let Spec { plugin, name, uses } = move spec
     let slot = (try c.free_fibers.pop()).ok() ?? c.fibers.len().to_u32()
     let serial = next_serial(mut c)
@@ -337,10 +330,10 @@ priv fn admit<P, V, M>(mut c: Cord<P, V, M>, move path: Vec<u64>, move realms: V
             edges.push(Edge { name: id, place, entry: NONE, bound: 0 })
         }
     }
-    path.push(serial)
+    path_push(mut path, serial)
     let nobody = FiberId { slot: 0, serial: 0 }
     let f: Fiber<P> = Fiber {
-        serial, name: move name, plugin: one(move plugin), update: [], edges: move edges
+        serial, name: move name, plugin: .Some(move plugin), update: .None, edges: move edges
         state: .Pending, run: 0, open: false, holding: false, busy: false, queued: false
         leaving: false, stale: false, broken: false, failure: "", path: move path
         realms: move realms, tail: NONE, held: 0, owned_by: NONE, after: nobody, successor: nobody

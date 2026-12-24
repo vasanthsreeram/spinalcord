@@ -1,0 +1,7 @@
+/// The program behind the launch film: a brain, an eye and a heart, plugged in in any order.
+Package {
+    name: "body"
+    entry: "body.main"
+    deps: [Dep { name: "spinalcord" }]
+    caps: [.Stdio]
+}
