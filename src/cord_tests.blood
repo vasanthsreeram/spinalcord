@@ -317,6 +317,25 @@ test "waterfall passes the value on until someone stops it" {
     assert out == "x12!"
 }
 
+test "one plugin breaks and the others keep running" {
+    let c: Cord<Vec<Act>, u64, u64> = Cord.new()
+    let data = c.spawn(c.root(), script("database", [.Offer("db", 1), .Listen("hi", 1)]))?
+    let web = c.spawn(c.root(), script("web", [.Listen("hi", 2)]).using("db"))?
+    let agent = c.spawn(c.root(), script("agent", [.Listen("hi", 3)]).using("db"))?
+    assert run(mut c) == "+database +web +agent"
+    c.update(agent, [.Listen("hi", 4), .Break])?
+    assert run(mut c) == "+agent"
+    assert c.state(agent) is .Failed
+    assert c.state(web) is .Active && c.state(data) is .Active
+    assert c.service(c.root(), "db") is .Some(_)
+    let heard: Vec<u64> = []
+    let _ = c.emit("hi", .Everywhere) { _, move call => heard.push(call.msg) }
+    assert heard == [1, 2]
+    c.update(agent, [.Listen("hi", 5)])?
+    assert run(mut c) == "+agent"
+    assert c.state(agent) is .Active
+}
+
 test "emit_all goes on after a failure" {
     let c: Cord<Vec<Act>, u64, u64> = Cord.new()
     for i in 0..4 { let _ = c.on(c.root(), "hi", i)? }

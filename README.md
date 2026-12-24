@@ -4,7 +4,7 @@ A plugin runtime for long-lived programs, written in [Blood](https://github.com/
 
 Your program is made of plugins. Plugins offer services, use each other's services, listen to events and come and go while the program runs. Spinalcord decides **what starts, what stops and in which order**. Your code does the actual work.
 
-It's a redesign of the ideas in [cordis-rs](https://github.com/dshbox/cordis-rs) for Blood.
+It's a rewrite in Blood of the ideas in [Cordis](https://github.com/cordiverse/cordis), the TypeScript plugin framework, and of its Rust port, [cordis-rs](https://github.com/dshbox/cordis-rs).
 
 > **Early version.** Blood itself is pre-alpha, and this API may still change. This version is built for Blood 0.0.22.
 
@@ -80,6 +80,7 @@ database: closed
 | **Services** | A plugin starts when everything it uses is there. When a service goes away or is replaced, its users stop and start again by themselves. |
 | **Safe order** | A plugin's users are **fully cleaned up before the plugin itself**. During cleanup, a plugin still sees the services it started with. |
 | **Cleanup** | Everything a plugin registers goes away with it, newest first. A failed start is rolled back and tried again when a service it uses changes. |
+| **One breaks, the rest run** | When a plugin fails, only that plugin stops. The others stay up and keep answering events. |
 | **Live changes** | `restart`, `update` (same id, new config), `replace` (new id, after the old one is gone), `spawn_child` (stops with its owner), `shutdown`. |
 | **Events** | `emit`, `emit_all`, `query` (first answer wins) and `waterfall` (each listener changes the value), with scopes, `once`, `first` and `global`. |
 | **Realms** | Give a tenant its own database and share the metrics: `isolate`, `new_realm`, `place`. |
@@ -91,7 +92,7 @@ database: closed
 
 ## Compared with cordis-rs
 
-What Spinalcord does better:
+What Spinalcord does better than the Rust port:
 
 - **Cleanup order is guaranteed between plugins.** A database can't close while a plugin that uses it is still cleaning up. Cordis hides the service first, but doesn't wait for its users.
 - **No self-deadlock to guard against.** Nothing in a cord waits, so a plugin may dispose or restart itself, or anyone else, at any time. Cordis needs a `LifecycleRecursion` error for this.
@@ -99,22 +100,33 @@ What Spinalcord does better:
 - **It runs where you want.** No Tokio, no dependencies.
 - **It has `shutdown`,** and children that stop with their owner.
 
-It's also faster. Same cases and same timed part as cordis-core's own benchmark, on one Apple Silicon Mac:
+## Speed, against both
 
-| Case | Spinalcord 0.1.1 | cordis-core 0.6 |
-|---|---:|---:|
-| Start a plugin | 77 ns | 487 ns |
-| Restart a plugin | 30 ns | 7,822 ns |
-| Update a plugin | 29 ns | 8,147 ns |
-| Replace a plugin | 52 ns | 8,738 ns |
-| Event to 1 listener | 7 ns | 142 ns |
-| Event to 32 listeners | 83 ns | 2,373 ns |
-| New service, 1 user starts | 54 ns | 7,948 ns |
-| New service, 32 users start | 875 ns | 50,492 ns |
+The same cases on one Apple M5 Mac: Cordis 4.0.0-rc.16 on Node 25.8, cordis-core 0.6.1, and Spinalcord 0.1.1.
 
-Read these fairly: Cordis runs async plugins across threads and that costs time, above all in the restart and update rows. A cord leaves threads to you. The plugins here do nothing, so this is only the runtime's own cost. Spinalcord's column is the slowest of eight runs; run it yourself with `blood build bench.main -o bench-sc && ./bench-sc`.
+| Case | Cordis (TypeScript) | cordis-rs (Rust) | Spinalcord (Blood) |
+|---|---:|---:|---:|
+| Start a plugin | 20,458 ns | 487 ns | 77 ns |
+| Restart a plugin | 5,178 ns | 7,822 ns | 30 ns |
+| Replace a plugin | 25,345 ns | 8,738 ns | 52 ns |
+| Event to 1 listener | 794 ns | 142 ns | 7 ns |
+| Event to 32 listeners | 4,758 ns | 2,373 ns | 83 ns |
+| New service, 1 user starts | 13,994 ns | 7,948 ns | 54 ns |
+| New service, 32 users start | 162,889 ns | 50,492 ns | 875 ns |
+| A small app, open to close | 45 ms | 2.4 ms | 1.7 ms |
+| Its memory | 49 MB | 2.4 MB | 1.5 MB |
 
-What Cordis has and Spinalcord doesn't:
+Read these fairly:
+
+- Both versions of Cordis run async plugins, and that costs time. A cord leaves async and threads to you.
+- The plugins here do nothing, so this is only the runtime's own cost.
+- Of the TypeScript app's 45 ms and 49 MB, 36 ms and 45 MB are Node itself.
+- The small apps are each project's hello example, so they aren't line for line the same.
+- Spinalcord's column is the slowest of eight runs. The TypeScript column is the middle one of three, and the Rust column comes from cordis-core's own benchmark.
+
+Run them yourself: `blood build bench.main -o bench-sc && ./bench-sc`, and [`bench/cordis.mjs`](bench/cordis.mjs) for the TypeScript one.
+
+## What cordis-rs has that Spinalcord doesn't
 
 - **Built-in async.** Here you run the jobs, on whatever you like.
 - **Catching panics.** A trap in Blood ends the program. Return failures instead.
